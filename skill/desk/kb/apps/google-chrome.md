@@ -1,0 +1,7 @@
+# Google Chrome (google-chrome)
+
+- Verified 2026-12-25: Netflix player, with no Chrome extension tools available. `desk shot`, then `desk click --img X Y` on the play button (bottom left) resumes playback; `desk key f -w google-chrome` after that click toggles full screen. Move the pointer off the control bar afterwards (`desk move 960 500`) so the controls can hide.
+- Verified 2026-12-25: Netflix by keyboard alone, 21 s for four steps: `desk key space -w Netflix` toggles play/pause and `desk key f -w Netflix` toggles full screen, no click needed first. `desk windows` confirms full screen (window becomes 1920x1200, flagged fullscreen); play state needs one `desk shot -w Netflix` (pause icon = playing, play icon = paused).
+- The Chrome extension tools cannot reach this tab: see `toolkits/chromium.md`.
+- Verified 2026-12-25: NYT Wordle. Open with `google-chrome URL` from the shell (new tab in the existing window), click Play, then "Continue to Wordle" (bottom right of the pre-game ad page). Guesses go in with `desk type WORD -w google-chrome --enter`; wait 3 s for the tiles to flip before `desk shot -w google-chrome`.
+- Fixed 2026-12-25: `desk shot` used to time out ("frame capture failed: timeout") whenever the screen was static and a window was full screen, e.g. Netflix paused. Cause: the compositor sends no frame until something changes. `desk shot` now nudges the pointer one pixel when no frame arrives; expect about 0.9 s instead of 0.5 s in that situation, and the player's controls may show in the shot.

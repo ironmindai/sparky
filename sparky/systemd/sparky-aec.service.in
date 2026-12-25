@@ -1,0 +1,12 @@
+[Unit]
+Description=Echo canceller for Sparky's microphone
+After=pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=@PIPEWIRE@ -c @INSTALL_DIR@/sparky/aec.conf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

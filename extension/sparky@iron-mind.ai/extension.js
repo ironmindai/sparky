@@ -1,0 +1,885 @@
+// Sparky's face: a top-bar indicator, a small menu to type or reset, and a
+// transcript bubble. All the work happens in the sparkyd service; this only
+// mirrors its events from $XDG_RUNTIME_DIR/sparky.sock (JSON lines).
+
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
+import St from 'gi://St';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+import Cairo from 'cairo';
+
+import {Orb} from './face.js';
+import {GpuOrb} from './face-gpu.js';
+
+const LOOK = {
+    offline: ['dialog-warning-symbolic', 'Sparky offline'],
+    starting: ['content-loading-symbolic', 'Sparky…'],
+    idle: ['audio-input-microphone-symbolic', 'Sparky'],
+    hearing: ['microphone-sensitivity-high-symbolic', 'Sparky'],
+    attentive: ['microphone-sensitivity-high-symbolic', 'listening'],
+    thinking: ['content-loading-symbolic', 'thinking…'],
+    speaking: ['audio-speakers-symbolic', 'speaking'],
+    muted: ['microphone-disabled-symbolic', 'muted'],
+};
+const WORDS = ['sparky', 'stop'];
+const TRAIN_STYLE = 'background-color: rgba(24,24,28,0.96); border-radius: 16px; padding: 18px 22px; ' +
+    'width: 520px; border: 1px solid rgba(255,255,255,0.14);';
+const OSD_STYLE = 'background-color: rgba(24,24,28,0.92); border-radius: 14px; ' +
+    'padding: 12px 16px; width: 460px; border: 1px solid rgba(255,255,255,0.12);';
+
+function wrapping(label) {
+    label.clutter_text.set({
+        line_wrap: true,
+        line_wrap_mode: Pango.WrapMode.WORD_CHAR,
+        ellipsize: Pango.EllipsizeMode.NONE,
+    });
+    return label;
+}
+
+// A plain wrapper around a stock PanelMenu.Button rather than a GObject
+// subclass: nothing to register, so the extension can be reloaded freely.
+class Indicator {
+    constructor(send) {
+        this._send = send;
+        this.button = new PanelMenu.Button(0.5, 'Sparky');
+        const box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
+        this._icon = new St.Icon({icon_name: LOOK.offline[0], style_class: 'system-status-icon'});
+        this._label = new St.Label({text: LOOK.offline[1], y_align: Clutter.ActorAlign.CENTER});
+        box.add_child(this._icon);
+        box.add_child(this._label);
+        this.button.add_child(box);
+        const menu = this.button.menu;
+
+        this._heard = new PopupMenu.PopupMenuItem('Say “Sparky, …” or type below', {reactive: false});
+        this._reply = new PopupMenu.PopupMenuItem('', {reactive: false});
+        wrapping(this._heard.label);
+        wrapping(this._reply.label);
+        this._heard.label.style = 'max-width: 420px; color: rgba(255,255,255,0.65);';
+        this._reply.label.style = 'max-width: 420px;';
+        menu.addMenuItem(this._heard);
+        menu.addMenuItem(this._reply);
+
+        const entryItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._entry = new St.Entry({hint_text: 'Ask Sparky…', x_expand: true, can_focus: true,
+            style: 'min-width: 380px;'});
+        this._entry.clutter_text.connect('activate', () => {
+            const text = this._entry.get_text().trim();
+            if (text) {
+                this._send({cmd: 'ask', text});
+                this._entry.set_text('');
+                menu.close();
+            }
+        });
+        entryItem.add_child(this._entry);
+        menu.addMenuItem(entryItem);
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._trainMenu = new PopupMenu.PopupSubMenuMenuItem('Voice training');
+        this._trainItems = {};
+        this._trainStatus = new PopupMenu.PopupMenuItem('', {reactive: false});
+        this._trainMenu.menu.addMenuItem(this._trainStatus);
+        this._trainMenu.menu.addAction('Record both words (recommended)', () => this._send({cmd: 'train', words: WORDS}));
+        this._trainMenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        for (const word of WORDS) {
+            this._trainItems[word] = this._trainMenu.menu.addAction('', () => this._send({cmd: 'train', words: [word]}));
+        }
+        this._trainMenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._retrainItem = this._trainMenu.menu.addAction('', () => this._send({cmd: 'train', words: WORDS, retrain: true}));
+        menu.addMenuItem(this._trainMenu);
+        this.setTrained([]);
+        this.setMined({});
+        menu.addAction('Stop', () => this._send({cmd: 'stop'}));
+        menu.addAction('New session', () => this._send({cmd: 'reset'}));
+        this._muteItem = menu.addAction('Mute microphone', () =>
+            this._send({cmd: 'mute', on: !this._muted}));
+        this._muted = false;
+
+        menu.connect('open-state-changed', (_menu, open) => {
+            if (open) {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    this._entry.grab_key_focus();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        });
+    }
+
+    setState(state, detail) {
+        const [icon, text] = LOOK[state] ?? LOOK.idle;
+        this._icon.icon_name = icon;
+        this._label.text = detail ? detail.slice(0, 48) : text;
+        this._muted = state === 'muted';
+        this._muteItem.label.text = this._muted ? 'Unmute microphone' : 'Mute microphone';
+    }
+
+    setTrained(list) {
+        const done = WORDS.filter(w => list.includes(w)).length;
+        this._trainStatus.label.text = done === WORDS.length
+            ? 'Both words trained'
+            : done === 0
+                ? 'Not trained yet: using speech recognition only'
+                : `${done} of ${WORDS.length} trained: the other uses speech recognition. Record both to finish.`;
+        this._trainStatus.label.style = 'max-width: 330px; color: rgba(255,255,255,0.65);';
+        wrapping(this._trainStatus.label);
+        for (const word of WORDS)
+            this._trainItems[word].label.text = `Re-record “${word}”  ${list.includes(word) ? '✓' : '○ not trained'}`;
+    }
+
+    setMined(mined) {
+        const n = Object.values(mined).reduce((a, k) => a + (k.false ?? 0) + (k.positive ?? 0), 0);
+        this._retrainItem.label.text = n > 0
+            ? `Retrain from my room (${n} new clip${n === 1 ? '' : 's'})`
+            : 'Retrain from my room (nothing new yet)';
+    }
+
+    setExchange(heard, reply) {
+        if (heard !== null)
+            this._heard.label.text = heard;
+        if (reply !== null)
+            this._reply.label.text = reply.slice(-700);
+    }
+
+    destroy() {
+        this.button.destroy();
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// The face: Sparky's orb drawn straight onto the desktop, with no window.
+// Three looks: hidden, companion (a small widget in the bottom-right corner) and
+// ambient (the whole screen, dimmed, like a screensaver). Nothing here takes clicks.
+// ---------------------------------------------------------------------------
+class FaceOverlay {
+    constructor(renderer = 'gpu') {
+        this._orb = new Orb({points: 460});
+        this.mode = 'hidden';
+        this._broken = false;
+        this._last = GLib.get_monotonic_time();
+        this._captionTimer = null;
+        this._renderer = renderer;      // 'gpu' (a shader) or 'cairo' (drawn on the processor, the fallback)
+        this._gpu = null;
+        this._active = 'cairo';         // which of the two views is on screen right now
+
+        this._backdrop = new St.Widget({reactive: false, visible: false, opacity: 0,
+            style: 'background-color: rgb(6, 8, 12);'});
+        this._area = new St.DrawingArea({reactive: false, visible: false});       // the Cairo view
+        this._gpuActor = new St.Widget({reactive: false, visible: false});         // the shader view
+        this._text = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, reactive: false,
+            visible: false, opacity: 0});
+        this._clock = new St.Label({x_align: Clutter.ActorAlign.CENTER,
+            style: 'color: rgba(255,236,208,0.80); font-size: 46pt; font-weight: 200;'});
+        this._caption = wrapping(new St.Label({x_align: Clutter.ActorAlign.CENTER, text: '',
+            style: 'color: rgba(255,214,160,0.86); font-size: 15pt; max-width: 900px; text-align: center; padding-top: 14px;'}));
+        this._text.add_child(this._clock);
+        this._text.add_child(this._caption);
+        for (const a of [this._backdrop, this._area, this._gpuActor, this._text])
+            Main.layoutManager.addTopChrome(a);
+
+        this._area.connect('repaint', () => this._repaint());
+        this._loop = null;          // a plain timer: a Clutter timeline would keep the whole shell redrawing
+        this._interval = 33;        // ms between frames for the Cairo view (30 a second)
+        this._lastPaint = 0;
+        this._cost = 0;             // smoothed milliseconds per Cairo repaint
+        this._painted = 0;
+        this._clockTimer = null;
+        this._frames = 0;
+        this._paints = 0;
+        this._statTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+            if (this._frames)
+                console.log(`Sparky face: ${this._active} ${(this._frames / 5).toFixed(0)} frames/s, ${this._cost.toFixed(1)} ms per paint, ` +
+                    `interval=${this._interval}ms detail=${this._orb.detail} mode=${this.mode}`);
+            this._frames = this._paints = 0;
+            return GLib.SOURCE_CONTINUE;
+        });
+        this._buildGpu();
+    }
+
+    _buildGpu() {
+        if (this._renderer !== 'gpu' || this._gpu)
+            return;
+        try {
+            this._gpu = new GpuOrb(this._orb);
+            this._gpu.attach(this._gpuActor);
+        } catch (e) {
+            console.error(`Sparky face: the shader renderer is unavailable (${e}); using the Cairo one`);
+            this._gpu = null;
+        }
+    }
+
+    setColor(spec) {
+        const named = {amber: [255, 178, 84], cyan: [95, 212, 255], violet: [172, 140, 255], green: [104, 232, 166],
+            red: [255, 110, 100], white: [235, 240, 255], pink: [255, 140, 200]};
+        let rgb = named[String(spec).toLowerCase()];
+        const m = /^#?([0-9a-f]{6})$/i.exec(String(spec));
+        if (!rgb && m)
+            rgb = [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16));
+        if (rgb && rgb.some((v, i) => v !== this._orb.color[i]))
+            this._orb.setColor(rgb);
+    }
+
+    setRenderer(name) {
+        if (name === this._renderer || !['gpu', 'cairo'].includes(name))
+            return;
+        this._renderer = name;      // takes effect the next time the face appears
+    }
+
+    get _view() { return this._active === 'gpu' ? this._gpuActor : this._area; }
+
+    // -- geometry --------------------------------------------------------------
+    // The Cairo view paints small (`inner` pixels) and the compositor scales it up to the size it is shown
+    // at (`disp`). The shader view paints every pixel at the size shown, so there `inner` equals `disp`.
+    _geometry(mode) {
+        const m = Main.layoutManager.primaryMonitor, gpu = this._active === 'gpu';
+        if (mode === 'ambient') {
+            const d = Math.round(Math.min(m.height * 0.9, m.width * 0.6, 980));
+            return {x: Math.round(m.x + (m.width - d) / 2), y: Math.round(m.y + (m.height - d) / 2 - m.height * 0.05), disp: d, inner: gpu ? d : 340};
+        }
+        const d = Math.round(Math.max(180, Math.min(230, m.height * 0.2))), margin = 18;
+        return {x: m.x + m.width - d - margin, y: m.y + m.height - d - margin, disp: d, inner: gpu ? d : 160};
+    }
+
+    _place(g) {
+        this._view.set({x: g.x, y: g.y, width: g.inner, height: g.inner});
+        this._view.set_scale(g.disp / g.inner, g.disp / g.inner);
+    }
+
+    _reinner(inner) {
+        // Change how finely the Cairo view is painted without changing how big it looks.
+        const v = this._view, disp = v.width * v.scale_x;
+        v.set({width: inner, height: inner});
+        v.set_scale(disp / inner, disp / inner);
+    }
+
+    setMode(mode) {
+        if (mode === this.mode)
+            return;
+        const wasHidden = this.mode === 'hidden';
+        if (wasHidden && mode !== 'hidden') {
+            // Pick the view for this appearance.
+            this._active = this._renderer === 'gpu' && this._gpu && !this._broken ? 'gpu' : 'cairo';
+            this._orb.detail = 1;
+            if (this._gpu)
+                this._gpu.maxPoints = 240;
+        }
+        this.mode = mode;
+        const m = Main.layoutManager.primaryMonitor;
+        const g = this._geometry(mode === 'hidden' ? 'companion' : mode);
+        const view = this._view;
+        if (wasHidden || !view.visible)
+            this._place(g);
+        if (mode !== 'hidden') {
+            view.show();
+            this._orb.setPresence(1);
+            this._startLoop();
+        } else {
+            this._orb.setPresence(0);
+        }
+        if (!wasHidden) {
+            if (this._active === 'gpu') {
+                view.ease({x: g.x, y: g.y, width: g.inner, height: g.inner, duration: 900,
+                    mode: Clutter.AnimationMode.EASE_IN_OUT_CUBIC});
+            } else {
+                this._reinner(Math.max(g.inner, view.width));       // grow the canvas first, never shrink it mid-flight
+                const k = g.disp / view.width;
+                view.ease({x: g.x, y: g.y, scale_x: k, scale_y: k, duration: 900,
+                    mode: Clutter.AnimationMode.EASE_IN_OUT_CUBIC,
+                    onComplete: () => { if (this.mode !== 'ambient') this._reinner(g.inner); }});
+            }
+        }
+        // The shader's cost grows with the number of pixels, so the full-screen look uses fewer sparks.
+        if (this._gpu)
+            this._gpu.maxPoints = mode === 'ambient' ? 170 : 240;
+
+        const ambient = mode === 'ambient';
+        this._backdrop.set({x: m.x, y: m.y, width: m.width, height: m.height});
+        if (ambient)
+            this._backdrop.show();
+        this._backdrop.ease({opacity: ambient ? 236 : 0, duration: ambient ? 1100 : 700,
+            mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
+            onComplete: () => { if (this.mode !== 'ambient') this._backdrop.hide(); }});
+        this._showText(ambient);
+    }
+
+    _showText(on) {
+        const m = Main.layoutManager.primaryMonitor;
+        if (on) {
+            this._text.set({x: m.x, y: Math.round(m.y + m.height * 0.76), width: m.width});
+            this._tickClock();
+            this._text.show();
+            this._clockTimer ??= GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => { this._tickClock(); return GLib.SOURCE_CONTINUE; });
+        } else if (this._clockTimer) {
+            GLib.source_remove(this._clockTimer);
+            this._clockTimer = null;
+        }
+        this._text.ease({opacity: on ? 255 : 0, duration: 800, mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
+            onComplete: () => { if (this.mode !== 'ambient') this._text.hide(); }});
+    }
+
+    _tickClock() {
+        this._clock.text = GLib.DateTime.new_now_local().format('%H:%M');
+    }
+
+    caption(text) {
+        if (this.mode !== 'ambient')
+            return;
+        this._caption.text = text.slice(-260);
+        if (this._captionTimer)
+            GLib.source_remove(this._captionTimer);
+        this._captionTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 14, () => {
+            this._captionTimer = null;
+            this._caption.text = '';
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // -- the drawing loop -----------------------------------------------------------
+    _startLoop() {
+        if (this._loop)
+            return;
+        this._last = GLib.get_monotonic_time();
+        const ms = this._active === 'gpu' ? 16 : this._interval;
+        this._loop = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            this._frame();
+            return this._loop ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _stopLoop() {
+        if (this._loop) {
+            GLib.source_remove(this._loop);
+            this._loop = null;
+        }
+    }
+
+    _frame() {
+        const now = GLib.get_monotonic_time(), dt = (now - this._last) / 1e6;
+        this._last = now;
+        this._frames++;
+        this._orb.update(dt);
+        if (!this._orb.visible && this.mode === 'hidden') {
+            this._stopLoop();
+            this._view.hide();
+            return;
+        }
+        if (this._active === 'gpu') {
+            try {
+                this._gpu.update();
+                this._gpuActor.queue_redraw();
+            } catch (e) {
+                console.error(`Sparky face: shader update failed (${e}); switching to the Cairo view`);
+                this._broken = true;
+                this._gpuActor.hide();
+                this._active = 'cairo';
+                this._place(this._geometry(this.mode === 'hidden' ? 'companion' : this.mode));
+                this._area.show();
+                this._stopLoop();
+                this._startLoop();
+            }
+            return;
+        }
+        this._paints++;
+        this._area.queue_repaint();
+    }
+
+    _adapt() {
+        // Called every 45 Cairo paints. Painting is the cost, so a slow machine gets fewer frames first, then a thinner cloud.
+        const was = this._interval;
+        if (this._cost > 9 && this._interval < 50) this._interval = 50;
+        else if (this._cost > 14 && this._orb.detail === 1) this._orb.detail = 2;
+        else if (this._cost < 4 && this._interval > 33) this._interval = 33;
+        if (this._interval !== was && this._loop) {
+            this._stopLoop();
+            this._startLoop();
+        }
+    }
+
+    _repaint() {
+        // Drawing straight onto the widget's own surface is about four times slower than drawing onto
+        // a plain in-memory one, so the orb is drawn offscreen and copied over in a single paint.
+        const cr = this._area.get_context();
+        try {
+            if (this._active === 'cairo') {
+                const t0 = GLib.get_monotonic_time();
+                const [sw, sh] = this._area.get_surface_size();
+                const lw = this._area.width || sw, ds = sw / lw;      // device pixels per logical pixel
+                if (!this._off || this._offW !== sw || this._offH !== sh) {
+                    this._offCr?.$dispose();
+                    this._off = new Cairo.ImageSurface(Cairo.Format.ARGB32, sw, sh);
+                    this._off.setDeviceScale(ds, ds);
+                    this._offCr = new Cairo.Context(this._off);
+                    this._offW = sw; this._offH = sh;
+                }
+                const o = this._offCr;
+                o.setOperator(Cairo.Operator.CLEAR);
+                o.paint();
+                o.setOperator(Cairo.Operator.OVER);
+                this._orb.draw(o, lw, sh / ds, ds);
+                cr.setOperator(Cairo.Operator.SOURCE);
+                cr.setSourceSurface(this._off, 0, 0);
+                cr.paint();
+                this._cost += ((GLib.get_monotonic_time() - t0) / 1000 - this._cost) * 0.1;
+                if (++this._painted % 45 === 0)
+                    this._adapt();
+            }
+        } catch (e) {
+            console.error(`Sparky face: ${e}\n${e.stack}`);
+        }
+        cr.$dispose();
+    }
+
+    // -- inputs --------------------------------------------------------------------
+    setState(state) { this._orb.setState(state); }
+    setLevels(out, inn) { this._orb.setLevels(out, inn); }
+    pulse() { this._orb.pulse(); }
+
+    destroy() {
+        this._stopLoop();
+        for (const id of [this._clockTimer, this._captionTimer, this._statTimer]) {
+            if (id)
+                GLib.source_remove(id);
+        }
+        this._gpu?.detach();
+        for (const a of [this._backdrop, this._area, this._gpuActor, this._text]) {
+            Main.layoutManager.removeChrome(a);
+            a.destroy();
+        }
+    }
+}
+
+// Decides which look the face has: your preference, whether Sparky is engaged and whether
+// you have been away from the keyboard.
+class FaceController {
+    constructor(overlay) {
+        this._overlay = overlay;
+        this._pref = 'auto';        // auto | companion | ambient | hidden
+        this._idleSeconds = 120;
+        this._state = 'offline';
+        this._engaged = false;
+        this._userIdle = false;
+        this._away = false;         // Sparky asked the face to get out of the way
+        this._engagedTimer = null;
+        this._monitor = global.backend.get_core_idle_monitor();
+        this._idleWatch = null;
+        this._activeWatch = null;
+        this._armIdle();
+        this._armActive();
+        this._windowSignal = global.display.connect('window-created', () => {
+            // Something was opened on the screen: stop covering it.
+            if (this._overlay.mode === 'ambient') {
+                this._away = true;
+                this._evaluate();
+            }
+        });
+        this._evaluate();
+    }
+
+    _armIdle() {
+        if (this._idleWatch)
+            this._monitor.remove_watch(this._idleWatch);
+        this._idleWatch = this._monitor.add_idle_watch(this._idleSeconds * 1000, () => {
+            this._userIdle = true;
+            this._evaluate();
+        });
+    }
+
+    _armActive() {
+        this._activeWatch = this._monitor.add_user_active_watch(() => {
+            this._activeWatch = null;
+            this._userIdle = false;
+            this._away = false;
+            this._evaluate();
+            this._armActive();
+        });
+    }
+
+    setPref(pref) {
+        if (pref === 'away') {
+            this._away = true;
+        } else if (['auto', 'companion', 'ambient', 'hidden'].includes(pref)) {
+            this._pref = pref;
+            this._away = false;
+        }
+        this._evaluate();
+    }
+
+    setIdleSeconds(n) {
+        if (n > 0 && n !== this._idleSeconds) {
+            this._idleSeconds = n;
+            this._armIdle();
+        }
+    }
+
+    setState(state) {
+        this._state = state;
+        const active = ['hearing', 'attentive', 'thinking', 'speaking'].includes(state);
+        if (this._engagedTimer) {
+            GLib.source_remove(this._engagedTimer);
+            this._engagedTimer = null;
+        }
+        if (active) {
+            this._engaged = true;
+        } else {
+            this._engagedTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 8, () => {
+                this._engagedTimer = null;
+                this._engaged = false;
+                this._evaluate();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        this._evaluate();
+    }
+
+    _evaluate() {
+        let mode;
+        switch (this._pref) {
+        case 'hidden': mode = 'hidden'; break;
+        case 'companion': mode = 'companion'; break;
+        case 'ambient': mode = this._away ? 'companion' : 'ambient'; break;
+        default:
+            mode = this._userIdle && !this._away ? 'ambient' : this._engaged ? 'companion' : 'hidden';
+        }
+        this._overlay.setMode(mode);
+    }
+
+    destroy() {
+        for (const id of [this._engagedTimer])
+            if (id)
+                GLib.source_remove(id);
+        if (this._idleWatch)
+            this._monitor.remove_watch(this._idleWatch);
+        if (this._activeWatch)
+            this._monitor.remove_watch(this._activeWatch);
+        global.display.disconnect(this._windowSignal);
+    }
+}
+
+export default class SparkyExtension extends Extension {
+    enable() {
+        this._cancellable = new Gio.Cancellable();
+        this._reply = '';
+        this._state = 'offline';
+        this._indicator = new Indicator(msg => this._send(msg));
+        Main.panel.addToStatusArea('sparky', this._indicator.button, 0, 'right');
+
+        this._osd = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            visible: false,
+            reactive: false,
+            style: OSD_STYLE,
+        });
+        this._osdHeard = wrapping(new St.Label({style: 'color: rgba(255,255,255,0.6); font-size: 10.5pt;'}));
+        this._osdReply = wrapping(new St.Label({style: 'color: white; font-size: 12pt; padding-top: 4px;'}));
+        this._osd.add_child(this._osdHeard);
+        this._osd.add_child(this._osdReply);
+        Main.layoutManager.addTopChrome(this._osd);
+        this._osd.connect('notify::height', () => this._place());
+        this._buildTrainPanel();
+        this._face = new FaceOverlay();     // a shader by default; `face_renderer = cairo` in Sparky's config forces the fallback
+        this._faceCtl = new FaceController(this._face);
+
+        this._connect();
+    }
+
+    disable() {
+        this._faceCtl?.destroy();
+        this._faceCtl = null;
+        this._face?.destroy();
+        this._face = null;
+        this._cancellable.cancel();
+        for (const id of [this._retry, this._hideTimer]) {
+            if (id)
+                GLib.source_remove(id);
+        }
+        this._retry = this._hideTimer = null;
+        this._conn?.close(null);
+        this._conn = null;
+        Main.layoutManager.removeChrome(this._osd);
+        this._osd.destroy();
+        this._osd = null;
+        if (this._trainHide)
+            GLib.source_remove(this._trainHide);
+        this._trainHide = null;
+        Main.layoutManager.removeChrome(this._train);
+        this._train.destroy();
+        this._train = null;
+        this._indicator.destroy();
+        this._indicator = null;
+    }
+
+    // -- connection --------------------------------------------------------
+    _connect() {
+        const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'sparky.sock']);
+        const client = new Gio.SocketClient();
+        client.connect_async(Gio.UnixSocketAddress.new(path), this._cancellable, (c, res) => {
+            try {
+                this._conn = c.connect_finish(res);
+            } catch (e) {
+                this._offline(e);
+                return;
+            }
+            const input = new Gio.DataInputStream({base_stream: this._conn.get_input_stream()});
+            this._send({cmd: 'subscribe', levels: true});
+            this._read(input);
+        });
+    }
+
+    _read(input) {
+        input.read_line_async(GLib.PRIORITY_DEFAULT, this._cancellable, (stream, res) => {
+            let line;
+            try {
+                [line] = stream.read_line_finish_utf8(res);
+            } catch (e) {
+                this._offline(e);
+                return;
+            }
+            if (line === null) {
+                this._offline();
+                return;
+            }
+            try {
+                this._onEvent(JSON.parse(line));
+            } catch (e) {
+                console.error(`Sparky: bad event: ${e}`);
+            }
+            this._read(input);
+        });
+    }
+
+    _offline(error) {
+        if (error?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED) || !this._indicator)
+            return;
+        this._conn = null;
+        this._setState('offline');
+        this._retry = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
+            this._retry = null;
+            this._connect();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _send(msg) {
+        try {
+            this._conn?.get_output_stream().write_all(
+                new TextEncoder().encode(`${JSON.stringify(msg)}\n`), null);
+        } catch (e) {
+            console.error(`Sparky: send failed: ${e}`);
+        }
+    }
+
+    // -- events ------------------------------------------------------------
+    _onEvent(e) {
+        switch (e.type) {
+        case 'status':
+            this._indicator.setTrained(e.trained ?? []);
+            this._indicator.setMined(e.mined ?? {});
+            this._face?.setRenderer(e.face_renderer);
+            if (e.face_color)
+                this._face?.setColor(e.face_color);
+            this._faceCtl?.setIdleSeconds(e.face_idle);
+            this._faceCtl?.setPref(e.face);
+            this._setState(e.state);
+            break;
+        case 'level':
+            if (e.src === 'out')
+                this._face?.setLevels(e.v, null);
+            else
+                this._face?.setLevels(null, e.v);
+            break;
+        case 'wake':
+            this._face?.pulse();
+            break;
+        case 'face':
+            if (e.color)
+                this._face?.setColor(e.color);
+            this._faceCtl?.setIdleSeconds(e.idle);
+            this._faceCtl?.setPref(e.mode);
+            break;
+        case 'state':
+            this._setState(e.state);
+            break;
+        case 'train':
+            this._onTrain(e);
+            break;
+        case 'heard':
+            this._reply = '';
+            this._indicator.setExchange(`You: ${e.text}`, '');
+            if (!e.replay)
+                this._show(`You: ${e.text}`, '');
+            break;
+        case 'delta':
+            this._reply += e.text;
+            this._show(null, this._reply.trim());
+            break;
+        case 'tool':
+            // Stay out of the way (and out of screenshots) while it works.
+            this._indicator.setState('thinking', e.text || e.name);
+            this._hide();
+            break;
+        case 'reply':
+            if (e.text)
+                this._reply = e.text;
+            this._indicator.setExchange(null, this._reply.trim());
+            if (!e.replay)
+                this._show(null, this._reply.trim());
+            break;
+        case 'reset':
+            this._reply = '';
+            this._indicator.setExchange('New session', '');
+            this._show('New session', '');
+            break;
+        case 'error':
+            this._show(null, e.text);
+            break;
+        }
+    }
+
+    _setState(state) {
+        this._state = state;
+        this._face?.setState(state);
+        this._faceCtl?.setState(state);
+        this._indicator.setState(state);
+        if (state === 'idle' || state === 'attentive' || state === 'muted' || state === 'offline')
+            this._hideLater(state === 'attentive' ? 12 : 7);
+    }
+
+    // -- training panel --------------------------------------------------------
+    _buildTrainPanel() {
+        this._train = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, visible: false,
+            reactive: true, style: TRAIN_STYLE});
+        this._trainTitle = new St.Label({style: 'color: rgba(255,255,255,0.6); font-size: 10.5pt;'});
+        this._trainPrompt = wrapping(new St.Label({style: 'color: white; font-size: 15pt; padding: 10px 0 12px 0;'}));
+        const track = new St.Widget({style: 'background-color: rgba(255,255,255,0.12); border-radius: 3px; ' +
+            'height: 6px; width: 476px;'});
+        this._trainBar = new St.Widget({style: 'background-color: #5fb4ff; border-radius: 3px; height: 6px;', width: 0});
+        track.add_child(this._trainBar);
+        this._trainStep = new St.Label({style: 'color: rgba(255,255,255,0.6); font-size: 10pt; padding-top: 6px;'});
+        this._trainRec = new St.Label({text: '●  recording: speak now', visible: false,
+            style: 'color: #ff5f5f; font-size: 11pt; padding-top: 8px;'});
+        this._trainResults = wrapping(new St.Label({style: 'color: #9be29b; font-size: 10.5pt; padding-top: 8px;'}));
+        this._trainButton = new St.Button({label: 'Cancel', style_class: 'button', can_focus: true,
+            x_align: Clutter.ActorAlign.END, style: 'margin-top: 12px; padding: 6px 18px;'});
+        this._trainButton.connect('clicked', () => {
+            if (this._training)
+                this._send({cmd: 'train_cancel'});
+            else
+                this._train.visible = false;
+        });
+        for (const w of [this._trainTitle, this._trainPrompt, track, this._trainStep, this._trainRec,
+            this._trainResults, this._trainButton])
+            this._train.add_child(w);
+        Main.layoutManager.addTopChrome(this._train);
+        this._train.connect('notify::width', () => this._placeTrain());
+    }
+
+    _placeTrain() {
+        const m = Main.layoutManager.primaryMonitor;
+        if (m && this._train)
+            this._train.set_position(Math.floor(m.x + (m.width - this._train.width) / 2),
+                Math.floor(m.y + Main.panel.height + 16));
+    }
+
+    _onTrain(e) {
+        if (this._trainHide) {
+            GLib.source_remove(this._trainHide);
+            this._trainHide = null;
+        }
+        switch (e.phase) {
+        case 'start':
+            this._training = true;
+            this._trainTitle.text = `Training: ${e.words.join(', ')}`;
+            this._trainPrompt.text = 'Starting…';
+            this._trainStep.text = '';
+            this._trainResults.text = '';
+            this._trainBar.width = 0;
+            this._trainButton.label = 'Cancel';
+            this._train.visible = true;
+            this._hide();
+            break;
+        case 'say':
+            this._trainPrompt.text = e.text;
+            break;
+        case 'progress':
+            this._trainBar.width = Math.round(476 * e.frac);
+            this._trainStep.text = e.label ?? '';
+            break;
+        case 'record':
+            this._trainRec.visible = e.on;
+            break;
+        case 'training':
+            this._trainPrompt.text = 'Learning your voice…';
+            break;
+        case 'result':
+            this._trainResults.text += `${this._trainResults.text ? '\n' : ''}✓ ${e.word}: caught ${e.hits}, ` +
+                `${e.false} false trigger${e.false === 1 ? '' : 's'}`;
+            break;
+        case 'done':
+            this._training = false;
+            this._trainRec.visible = false;
+            this._trainTitle.text = e.cancelled ? 'Training cancelled' : 'Training finished';
+            if (e.cancelled)
+                this._trainPrompt.text = 'Nothing was changed.';
+            this._trainBar.width = e.cancelled ? this._trainBar.width : 476;
+            this._trainButton.label = 'Close';
+            this._send({cmd: 'status'});
+            this._trainHide = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 20, () => {
+                this._trainHide = null;
+                if (this._train)
+                    this._train.visible = false;
+                return GLib.SOURCE_REMOVE;
+            });
+            break;
+        }
+        this._placeTrain();
+    }
+
+    // -- transcript bubble ---------------------------------------------------
+    _show(heard, reply) {
+        if (this._face?.mode === 'ambient') {
+            if (reply)
+                this._face.caption(reply);
+            return;
+        }
+        if (heard !== null)
+            this._osdHeard.text = heard;
+        if (reply !== null) {
+            this._osdReply.text = reply.slice(-600);
+            this._osdReply.visible = reply.length > 0;
+        }
+        if (this._hideTimer) {
+            GLib.source_remove(this._hideTimer);
+            this._hideTimer = null;
+        }
+        this._osd.visible = true;
+        this._place();
+    }
+
+    _hide() {
+        if (this._osd)
+            this._osd.visible = false;
+    }
+
+    _hideLater(seconds) {
+        if (this._hideTimer)
+            GLib.source_remove(this._hideTimer);
+        this._hideTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
+            this._hideTimer = null;
+            this._hide();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _place() {
+        const m = Main.layoutManager.primaryMonitor;
+        if (!m || !this._osd)
+            return;
+        this._osd.set_position(
+            Math.floor(m.x + m.width - this._osd.width - 16),
+            Math.floor(m.y + Main.panel.height + 12));
+    }
+}

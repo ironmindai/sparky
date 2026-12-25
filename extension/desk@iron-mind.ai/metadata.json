@@ -1,0 +1,8 @@
+{
+  "uuid": "desk@iron-mind.ai",
+  "name": "Desk Bridge",
+  "description": "Exposes window list, geometry, stacking order and window management over D-Bus for the desk agent toolkit.",
+  "shell-version": ["49", "50", "51"],
+  "version": 1,
+  "url": "https://github.com/ironmindai/sparky"
+}

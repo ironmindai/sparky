@@ -1,0 +1,232 @@
+#!/usr/bin/python3
+"""sparky: talk to the Sparky daemon from a shell."""
+import argparse
+import json
+import os
+import socket
+import sys
+
+SOCKET = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky.sock')
+
+
+def connect():
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCKET)
+    except OSError:
+        sys.exit('sparky: daemon is not running (systemctl --user start sparky)')
+    return s, s.makefile('r')
+
+
+def send(s, **msg):
+    s.sendall((json.dumps(msg) + '\n').encode())
+
+
+def show(e, live=True):
+    kind = e['type']
+    if kind == 'heard':
+        print(f"\n you: {e['text']}")
+    elif kind == 'delta' and live:
+        print(e['text'], end='', flush=True)
+    elif kind == 'tool':
+        print(f"\n   [{e['name']}] {e['text']}")
+    elif kind == 'reply' and not live:
+        print(f" sparky: {e['text']}")
+    elif kind == 'state':
+        print(f"\n   ({e['state']})", end='' if live else '\n', flush=True)
+    elif kind in ('note', 'error'):
+        print(f"\n   {kind}: {e['text']}")
+    elif kind == 'reset':
+        print('\n   --- new session ---')
+
+
+def train(words):
+    """Hand over to the speech environment, which has numpy and onnxruntime."""
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    python = os.path.join(here, '.venv', 'bin', 'python')
+    os.execv(python, [python, '-W', 'ignore', '-m', 'sparky.train_session'] + words)
+
+
+def doctor():
+    """A plain checklist of what Sparky needs. Exit code 1 if something essential is missing."""
+    import glob
+    import shutil
+    import subprocess
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    data = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'sparky')
+    conf = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'sparky', 'config.toml')
+    bad = []
+
+    def out(ok, name, note=''):
+        mark = {True: '\033[32m ok \033[0m', False: '\033[31mFAIL\033[0m', None: '\033[33mwarn\033[0m'}[ok]
+        print(f'[{mark}] {name}' + (f'  {note}' if note else ''))
+        if ok is False:
+            bad.append(name)
+
+    def sh(*cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ''
+
+    claude = shutil.which('claude')
+    out(bool(claude), 'Claude Code installed', claude or 'install it and run `claude` once to log in: https://docs.claude.com/en/docs/claude-code')
+    venv = os.path.join(here, '.venv', 'bin', 'python')
+    out(os.path.exists(venv), 'Python environment', venv if os.path.exists(venv) else 'run ./install.sh')
+    cfg = ''
+    if os.path.isfile(conf):
+        cfg = open(conf).read()
+    voice = next((l.split('=', 1)[1].strip().strip('"\'') for l in cfg.splitlines() if l.strip().startswith('voice')), 'en_GB-alan-medium')
+    if voice.startswith('kokoro:'):
+        k = os.path.join(data, 'voices', 'kokoro', 'kokoro-v1.0.onnx')
+        out(os.path.exists(k), 'Kokoro voice files', 'run ./install.sh --voice kokoro' if not os.path.exists(k) else voice)
+    else:
+        v = os.path.join(data, 'voices', voice + '.onnx')
+        out(os.path.exists(v), 'Piper voice file', voice if os.path.exists(v) else 'run ./install.sh')
+    for tool, pkg in (('arecord', 'alsa-utils'), ('aplay', 'alsa-utils'), ('pw-record', 'pipewire-bin'), ('pw-cli', 'pipewire-bin')):
+        out(bool(shutil.which(tool)), f'{tool}', '' if shutil.which(tool) else f'sudo apt-get install {pkg}')
+    aec = glob.glob('/usr/lib/*/spa-0.2/aec/libspa-aec-webrtc.so')
+    out(bool(aec), 'PipeWire echo-cancel module', '' if aec else 'sudo apt-get install libspa-0.2-modules (without it Sparky hears itself)')
+    nodes = sh('pw-cli', 'ls', 'Node')
+    out('"sparky_mic"' in nodes if nodes else None, 'echo-cancelled microphone (sparky_mic)',
+        '' if '"sparky_mic"' in nodes else 'start it: systemctl --user start sparky-aec')
+    gv = sh('gnome-shell', '--version')
+    out(bool(gv) or None, 'GNOME Shell', gv or 'not found: no top-bar menu, face or desk')
+    out(os.environ.get('XDG_SESSION_TYPE') == 'wayland' or None, 'Wayland session', os.environ.get('XDG_SESSION_TYPE', '?'))
+    enabled = sh('gnome-extensions', 'list', '--enabled')
+    for e in ('sparky@iron-mind.ai', 'desk@iron-mind.ai'):
+        out(e in enabled or None, f'extension {e}', 'enabled' if e in enabled else 'not active yet: log out and back in')
+    try:
+        s, f = connect()
+        st = json.loads(f.readline())
+        out(True, 'Sparky service running', f"state={st.get('state')} ears={st.get('ears')} voice={st.get('voice')}")
+        out(bool(st.get('ears')), 'speech recognition loaded', '' if st.get('ears') else 'still loading? check: journalctl --user -u sparky')
+        trained = st.get('trained') or []
+        out(True if 'sparky' in trained else None, 'wake word trained', ', '.join(trained) or 'not yet: top bar → Sparky → Voice training (optional)')
+    except SystemExit:
+        out(False, 'Sparky service running', 'systemctl --user start sparky ; journalctl --user -u sparky')
+    print()
+    print('Everything essential is in place.' if not bad else f'{len(bad)} thing(s) need attention: ' + ', '.join(bad))
+    return 1 if bad else 0
+
+
+def history(args):
+    """Works without the daemon: reads the archive directly."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    from sparky import history as h
+    h.sync()
+    try:
+        day = h.parse_day(args.date) if getattr(args, 'date', None) else None
+        since = h.parse_day(args.since) if getattr(args, 'since', None) else None
+    except ValueError:
+        sys.exit('sparky: dates are today, yesterday, a weekday, "3 days ago" or YYYY-MM-DD')
+    if args.what == 'list':
+        rows = h.listing(day, since, args.last)
+        print('\n'.join(rows) if rows else 'no sessions in that range')
+    elif args.what == 'search':
+        hits = h.search(args.words, day, since, args.limit)
+        print('\n\n'.join(hits) if hits else 'nothing found; try fewer or different words, or `sparky history list`')
+    else:
+        session = h.find(args.id)
+        if not session:
+            sys.exit(f'sparky: no single session starts with {args.id!r} (see `sparky history list`)')
+        print(h.show(session, actions=not args.no_actions))
+
+
+def main():
+    p = argparse.ArgumentParser(prog='sparky', description=__doc__)
+    sub = p.add_subparsers(dest='cmd', required=True)
+    a = sub.add_parser('ask', help='send a request as text and print the reply')
+    a.add_argument('text', nargs='+')
+    a = sub.add_parser('say', help='speak this text aloud')
+    a.add_argument('text', nargs='+')
+    sub.add_parser('stop', help='stop talking and abandon the current task')
+    a = sub.add_parser('hear', help='test: act as if this had just been said aloud')
+    a.add_argument('text', nargs='*')
+    a.add_argument('--seconds', type=float, default=1.0, help='pretend the clip was this long')
+    a = sub.add_parser('reset', help='start a fresh session')
+    a.add_argument('--after-reply', action='store_true',
+                   help='wait until the reply in progress has been spoken (for Sparky itself)')
+    sub.add_parser('mute', help='stop listening to the microphone')
+    sub.add_parser('unmute', help='listen again')
+    sub.add_parser('status', help='show state')
+    a = sub.add_parser('set', help='change a setting now and save it, e.g. sparky set working_sound think-keys')
+    a.add_argument('key')
+    a.add_argument('value')
+    sub.add_parser('tail', help='follow everything Sparky hears, does and says')
+    sub.add_parser('doctor', help='check that everything Sparky needs is installed and working')
+    a = sub.add_parser('face', help='the orb on the desktop: show (small, bottom right), full (whole screen), hide, auto, away (get out of the way)')
+    a.add_argument('mode', choices=['show', 'full', 'hide', 'auto', 'away'])
+    sub.add_parser('train', help='guided recording session: teach it words in your voice (sparky train sparky stop "hang on")')
+    a = sub.add_parser('history', help='look up earlier conversations (sessions are archived, never resumed)')
+    hs = a.add_subparsers(dest='what', required=True)
+    b = hs.add_parser('list', help='one line per session')
+    b.add_argument('--date', help='today, yesterday, monday, "3 days ago" or YYYY-MM-DD')
+    b.add_argument('--since', help='from this day on (same forms)')
+    b.add_argument('--last', type=int, help='only the most recent N')
+    b = hs.add_parser('search', help='find turns that mention these words')
+    b.add_argument('words', nargs='+')
+    b.add_argument('--date')
+    b.add_argument('--since')
+    b.add_argument('--limit', type=int, default=8)
+    b = hs.add_parser('show', help='print a whole session')
+    b.add_argument('id', help='session id, or its first characters')
+    b.add_argument('--no-actions', action='store_true', help='leave out what was run')
+    args, extra = p.parse_known_args()
+    if args.cmd == 'doctor':
+        return doctor()
+    if extra and args.cmd != "train":
+        p.error("unrecognised arguments: " + " ".join(extra))
+    if args.cmd == 'train':
+        return train(extra)
+    if args.cmd == 'history':
+        return history(args)
+    s, f = connect()
+    status = json.loads(f.readline())
+    if args.cmd == 'status':
+        print(' '.join(f'{k}={v}' for k, v in status.items() if k != 'type'))
+    elif args.cmd == 'set':
+        send(s, cmd='set', key=args.key, value=args.value)
+        for line in f:
+            e = json.loads(line)
+            if e['type'] == 'note' and not e.get('replay'):
+                print(e['text'])
+                break
+    elif args.cmd == 'ask':
+        send(s, cmd='ask', text=' '.join(args.text))
+        asked = False
+        for line in f:
+            e = json.loads(line)
+            if e.get('replay'):
+                continue
+            if e['type'] == 'heard':
+                asked = True
+                continue
+            if not asked:
+                continue
+            if e['type'] == 'reply':
+                print()
+                break
+            if e['type'] in ('delta', 'tool', 'error'):
+                show(e)
+    elif args.cmd == 'tail':
+        try:
+            for line in f:
+                e = json.loads(line)
+                show(e, live=not e.get('replay'))
+        except KeyboardInterrupt:
+            pass
+    else:
+        msg = {'say': dict(cmd='say', text=' '.join(getattr(args, 'text', []))),
+               'hear': dict(cmd='hear', text=' '.join(getattr(args, 'text', [])),
+                            seconds=getattr(args, 'seconds', 1.0)),
+               'stop': dict(cmd='stop'),
+               'reset': dict(cmd='reset', after_reply=getattr(args, 'after_reply', False)),
+               'mute': dict(cmd='mute', on=True), 'unmute': dict(cmd='mute', on=False),
+               'face': dict(cmd='face', mode={'show': 'companion', 'full': 'ambient', 'hide': 'hidden', 'auto': 'auto', 'away': 'away'}.get(getattr(args, 'mode', ''), 'auto'))}[args.cmd]
+        send(s, **msg)
+        print('ok')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,278 @@
+"""The ears: microphone -> voice-activity segments -> local Whisper transcripts.
+
+Nothing leaves the machine: audio is transcribed locally and only the text of
+an utterance addressed to Sparky is ever passed on.
+"""
+import collections
+import re
+import subprocess
+import threading
+import time
+
+RATE = 16000
+FRAME_MS = 30
+FRAME_BYTES = RATE * FRAME_MS // 1000 * 2
+
+# Things Whisper invents from noise or silence.
+HALLUCINATIONS = {'', 'you', 'thank you', 'thanks', 'thanks for watching', 'bye', 'okay', 'so',
+                  'the', 'i', 'uh', 'um', 'hmm', 'thank you for watching', 'thank you very much'}
+
+
+def plain(text):
+    return ' '.join(re.sub(r'[^a-z0-9\' ]+', ' ', text.lower()).split())
+
+
+def plausible(text, seconds):
+    """Could a person have said this in that time? Whisper answers a short or
+    garbled clip with stock phrases from its training data ("Thanks for
+    watching. Bye. Bye."), often far more words than fit."""
+    return len(text.split()) <= 2 + 5 * seconds
+
+
+class Segmenter:
+    """Cuts a stream of 30 ms frames into utterances.
+
+    A frame counts as speech only if the voice detector says so AND it is
+    clearly louder than the recent background. That background may itself be
+    speech (a radio, a film, shop chatter), which a voice detector alone would
+    follow forever; a person addressing the machine is louder than the room.
+    """
+
+    def __init__(self, vad_level=2, end_silence_ms=750, max_seconds=12, min_rms=120, ratio=2.2, speak_rms=300):
+        import webrtcvad
+        self.vad = webrtcvad.Vad(vad_level)
+        self.end_frames = end_silence_ms // FRAME_MS
+        self.max_frames = int(max_seconds * 1000 // FRAME_MS)
+        self.min_rms, self.ratio, self.speak_rms = min_rms, ratio, speak_rms
+        self.floor = collections.deque(maxlen=200)   # ~6 s of background level
+        self.echo = collections.deque(maxlen=200)    # what is left of Sparky's own voice
+        self.active = False
+        self.last_rms = 0.0
+        self.reset()
+
+    def reset(self):
+        self.pre = collections.deque(maxlen=10)       # 300 ms of lead-in
+        self.recent = collections.deque(maxlen=8)
+        self.voiced, self.silence, self.active = [], 0, False
+        self.levels, self.onset_limit = [], 0.0   # loudness of the current utterance, for tuning
+
+    def threshold(self, speaking=False):
+        floor = sorted(self.floor)[len(self.floor) // 2] if len(self.floor) >= 30 else 0
+        level = max(self.min_rms, floor * self.ratio)
+        if speaking:
+            # Echo cancellation leaves a residue of Sparky's own voice; a
+            # person has to be clearly above its louder moments to count.
+            echo = sorted(self.echo)[len(self.echo) * 9 // 10] if len(self.echo) >= 15 else 0
+            level = max(level, self.speak_rms, echo * 1.6)
+        return level
+
+    def push(self, frame, speaking=False):
+        """Feed one frame; returns the PCM of a finished utterance, or None.
+        `speaking` is true while Sparky's own voice is playing."""
+        import numpy as np
+        rms = float(np.sqrt(np.mean(np.frombuffer(frame, dtype=np.int16).astype(np.float32) ** 2)))
+        self.last_rms = rms
+        limit = self.threshold(speaking)
+        speech = rms > limit and self.vad.is_speech(frame, RATE)
+        if not self.active:
+            (self.echo if speaking else self.floor).append(rms)
+            self.pre.append(frame)
+            self.recent.append(speech)
+            if sum(self.recent) >= 5:
+                self.active, self.silence = True, 0
+                self.voiced = list(self.pre)
+                self.recent.clear()
+                self.levels, self.onset_limit = [rms], limit
+            return None
+        # Once he is talking, what counts as still talking is judged against how
+        # loud he is: the tail of a sentence and the room's murmur are far below
+        # a spoken word, and must not keep the utterance open (and delay the reply).
+        if speech and self.levels and rms < 0.2 * sorted(self.levels)[len(self.levels) // 2]:
+            speech = False
+        self.voiced.append(frame)
+        self.silence = 0 if speech else self.silence + 1
+        if speech:
+            self.levels.append(rms)
+        if self.silence >= self.end_frames or len(self.voiced) >= self.max_frames:
+            pcm = b''.join(self.voiced[:len(self.voiced) - self.silence + 8])
+            self.reset()
+            return pcm if len(pcm) >= RATE * 2 * 0.35 else None
+        return None
+
+
+class Ears(threading.Thread):
+    def __init__(self, on_utterance, on_hearing=lambda on: None, model='small.en', device='auto',
+                 hint=None, is_speaking=lambda: False, mic_target='sparky_mic',
+                 on_partial=None, early='auto', wake_heads=None, on_wake=None, on_level=None, skip_check=None, **segmenter):
+        super().__init__(daemon=True, name='ears')
+        self.on_utterance = on_utterance
+        self.on_hearing = on_hearing
+        self.model_name, self.device = model, device
+        self.hint = hint
+        self.is_speaking = is_speaking   # true while Sparky itself is talking
+        self.mic_target = mic_target
+        self.source = None
+        # Peek at an utterance while it is still being spoken, so the name
+        # can be acknowledged at once. Only worth it where transcription is
+        # near-instant ('auto' = when running on the GPU).
+        self.on_partial = on_partial
+        self.early = early
+        self.segmenter_options = segmenter
+        # A keyword spotter taught from the user's own recordings (sparky/wake.py):
+        # it hears the name the moment it ends, without waiting for the sentence or Whisper.
+        self.wake_heads, self.on_wake = wake_heads, on_wake
+        self.on_level = on_level        # microphone loudness, every 30 ms frame
+        self.skip_check = skip_check    # may idle room talk be dropped unheard when the name detector heard nothing?
+        self.name_peak = 0.0            # highest 'sparky' score during the utterance in progress
+        self.skipped = 0
+        self.ring = collections.deque(maxlen=90)     # the last ~2.7 s of audio, kept so a detector hit can be saved
+        self.detector = None
+        self.paused = False
+        self.ready = threading.Event()
+        self.backend = None
+
+    @staticmethod
+    def _preload_cuda():
+        """Make the pip-installed CUDA libraries findable: CTranslate2 opens
+        them by name, and a library already loaded satisfies that."""
+        import ctypes
+        import glob
+        import site
+        for base in site.getsitepackages():
+            for pattern in ('nvidia/cublas/lib/libcublas*.so.*', 'nvidia/cudnn/lib/libcudnn*.so.*'):
+                for lib in sorted(glob.glob(f'{base}/{pattern}')):
+                    try:
+                        ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+                    except OSError:
+                        pass
+
+    def _load(self):
+        import numpy as np
+        from faster_whisper import WhisperModel
+        if self.device in ('auto', 'cuda'):
+            self._preload_cuda()
+        attempts = [('cuda', 'float16'), ('cpu', 'int8')] if self.device == 'auto' else \
+            [(self.device, 'float16' if self.device == 'cuda' else 'int8')]
+        for device, compute in attempts:
+            try:
+                model = WhisperModel(self.model_name, device=device, compute_type=compute)
+                list(model.transcribe(np.zeros(RATE, dtype=np.float32), beam_size=1)[0])  # warm-up
+                self.backend = f'{self.model_name} on {device}'
+                return model
+            except Exception as e:  # noqa: BLE001 - e.g. missing CUDA libraries
+                print(f'whisper on {device} unavailable: {str(e)[:120]}', flush=True)
+        raise RuntimeError('no usable Whisper backend')
+
+    def transcribe(self, pcm, fast=False):
+        import numpy as np
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        segments, _ = self.model.transcribe(
+            audio, language='en' if self.model_name.endswith('.en') else None,
+            beam_size=1 if fast else 2,
+            hotwords=self.hint, condition_on_previous_text=False, vad_filter=False)
+        parts = []
+        for seg in segments:
+            if seg.no_speech_prob > 0.6 and seg.avg_logprob < -0.8:
+                continue
+            parts.append(seg.text.strip())
+        text = ' '.join(parts).strip()
+        return text if plausible(text, len(audio) / RATE) else ''
+
+    def run(self):
+        self.model = self._load()
+        seg = Segmenter(**self.segmenter_options)
+        if self.wake_heads:
+            try:
+                from .wake import MultiDetector
+                self.detector = MultiDetector(self.wake_heads)
+            except Exception as e:  # noqa: BLE001 - Whisper still finds the name without it
+                print('wake detector unavailable:', e, flush=True)
+        self.ready.set()
+        while True:
+            self.source = self._source()
+            mic = subprocess.Popen(self._capture_command(self.source),
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                self._listen(mic, seg)
+            finally:
+                mic.kill()
+            time.sleep(1)  # microphone went away; try again
+
+    def set_heads(self, heads):
+        """Swap in newly trained models without a restart."""
+        self.wake_heads = heads
+        if self.detector is not None and heads:
+            from .wake import MultiDetector
+            self.detector = MultiDetector(heads, self.detector.features)
+
+    def _source(self):
+        """The echo-cancelled source if it is up, else the default microphone."""
+        try:
+            nodes = subprocess.run(['pw-cli', 'ls', 'Node'], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            nodes = ''
+        return self.mic_target if f'"{self.mic_target}"' in nodes else None
+
+    @staticmethod
+    def _capture_command(source):
+        if source:
+            return ['pw-record', '--target', source, '--rate', str(RATE), '--channels', '1',
+                    '--format', 's16', '--raw', '-']
+        return ['arecord', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', str(RATE), '-c', '1']
+
+    def _listen(self, mic, seg):
+        was_active = False
+        early = self.early if self.early == 'auto' else str(self.early).lower() in ('true', '1', 'yes', 'on')
+        peek = self.on_partial and (early is True or (early == 'auto' and 'cuda' in (self.backend or '')))
+        while True:
+            frame = mic.stdout.read(FRAME_BYTES)
+            if len(frame) < FRAME_BYTES:
+                return
+            self.ring.append(frame)
+            if self.on_level and seg.last_rms is not None and not self.paused:
+                self.on_level(seg.last_rms)
+            if self.detector and not self.paused:
+                try:
+                    for word, _, score in self.detector.feed(frame):
+                        self.on_wake(word, score, b''.join(self.ring))
+                    self.name_peak = max(self.name_peak, self.detector.scores.get('sparky', 0.0))
+                except Exception as e:  # noqa: BLE001
+                    print('wake detector error:', e, flush=True)
+                    self.detector = None
+            if self.paused:
+                if was_active:
+                    seg.reset()
+                    was_active = False
+                    self.on_hearing(False)
+                continue
+            loud = (sorted(seg.levels)[len(seg.levels) // 2] if seg.levels else 0.0, seg.onset_limit)
+            pcm = seg.push(frame, self.is_speaking())
+            finished = was_active and not seg.active
+            # 0.9 s and 1.8 s into an utterance, take an early look at it.
+            if peek and seg.active and len(seg.voiced) in (40, 70):
+                try:
+                    self.on_partial(self.transcribe(b''.join(seg.voiced), fast=True))
+                except Exception as e:  # noqa: BLE001
+                    print('early transcribe error:', e, flush=True)
+            if seg.active and not was_active:
+                self.on_hearing(True)
+            if not seg.active and not finished:
+                self.name_peak = 0.0        # between utterances; the finished one still needs its peak below
+            was_active = seg.active
+            if finished:
+                text, started = '', time.monotonic()
+                if (pcm and self.detector and 'sparky' in self.detector.heads and self.skip_check
+                        and self.name_peak < 0.3 and self.skip_check()):
+                    pcm = None      # nothing like the name was heard and nothing is expected: do not spend CPU on it
+                    self.skipped += 1
+                self.name_peak = 0.0
+                if pcm:
+                    try:
+                        text = self.transcribe(pcm)
+                    except Exception as e:  # noqa: BLE001
+                        print('transcribe error:', e, flush=True)
+                # Always report, even with nothing intelligible, so a paused
+                # voice knows to carry on.
+                self.on_hearing(False)
+                self.on_utterance(text, len(pcm or b'') / 2 / RATE, time.monotonic() - started,
+                                  {'level': round(loud[0]), 'gate': round(loud[1]), 'finished': started})

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Downloaded at install time (third-party models and voices stay out of the repository)
+sparky/wake/*.onnx
+sparky/wake/*.part
+
+# Generated sound effects and anything personal
+sparky/sounds/*.raw
+*.npy
+*.npz
+wake-data/
+wake-models/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

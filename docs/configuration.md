@@ -1,0 +1,49 @@
+# Configuration
+
+Settings live in `~/.config/sparky/config.toml` (see [`config.example.toml`](../config.example.toml) for a
+commented template). Only the keys you set are used; everything else keeps its default.
+
+- `sparky set KEY VALUE` changes a setting and saves it. Settings marked **restart** apply after
+  `systemctl --user restart sparky`; the rest apply at once.
+- Extra instructions for the assistant (your own tools, notes, name, preferences) go in
+  `~/.config/sparky/persona.local.md`; they are appended to the built-in instructions at the start of every
+  new session. See [`docs/personalising.md`](personalising.md).
+
+| Setting | Default | Restart | What it does |
+|---|---|---|---|
+| `wake_words` | `["sparky", "sparkie", "sparkey", "sparki", "sparkee", "spark e", "sparkly"]` |  | The name it answers to, spelled the ways speech recognition tends to hear it. Add yours here; for the best results also teach the name to the trained detector (see docs/voice-training.md). |
+| `wake_words_at_start` | `["sparking", "sparkling", "sparks", "parky", "starkey", "sporky"]` |  | near-misses of the name, accepted only as the first word of an utterance |
+| `followup_seconds` | `6` |  | After Sparky asks a question, or after you say just its name, it listens this long for speech that does not start with the wake word. |
+| `noise_hold_seconds` | `3.0` |  | A loud sound over Sparky's speech with no words in it (a dropped tool, a cough) pauses it this long; if nothing follows, it carries on. |
+| `stop_words` | `["stop", "stop it", "stop that", "stop talking", "cancel", "abort", "quiet", "be quiet", "silence", "shush", "shut up", "enough", "that's enough", "never mind", "nevermind", "forget it", "okay", "ok", "alright", "all right", "thanks", "thank you", "okay thanks", "ok thanks", "okay thank you", "got it", "okay stop", "ok stop"]` |  | Said on their own (with or without the name), these silence Sparky and drop what it was doing. Trailing "please", "a second" etc. are ignored. |
+| `hold_words` | `[]` |  | Like stop words, but Sparky then listens for what you say next. Words that pause Sparky and keep listening for what you say next. Empty by default: a short remark over Sparky already pauses it for noise_hold_seconds, and "stop" ends it. |
+| `followup` | `"always"` |  | always / question / never: when that window opens after a reply |
+| `barge_in` | `true` |  | talking over Sparky interrupts it, no wake word needed |
+| `model` | `""` | yes | Claude model alias; empty = Claude Code's default |
+| `effort` | `""` | yes | low / medium / high; empty = Claude Code's setting |
+| `chrome` | `true` | yes | Browser tools (Claude in Chrome): web pages are read and driven directly instead of by screenshot and pixel clicks. |
+| `min_loudness` | `50` | yes | The quietest voice it will notice, on a scale where normal speech is about 1500 and a whisper about 80. In a noisy room the bar rises by itself (2.2 times the background), so this only matters when it is quiet. Higher ignores far-away voices; lower hears you from further away or when you speak softly. |
+| `wake_model` | `true` | yes | Use the name detector trained from your recordings (sparky train sparky) when it exists. |
+| `face` | `"auto"` |  | The face on the desktop (drawn by the extension): auto / companion / ambient / hidden. auto = a small orb in the bottom-right corner while Sparky is engaged, the whole screen after face_idle_seconds without you touching the machine, nothing otherwise. |
+| `face_idle_seconds` | `120` |  |  |
+| `face_color` | `"amber"` |  | The orb's colour: amber, cyan, violet, green, red, pink, white, or a hex code like "#ff8800". Applies at once (`sparky set face_color violet`). |
+| `face_renderer` | `"gpu"` |  | gpu (a shader, sharp and light) or cairo (drawn on the processor) |
+| `skip_room_talk` | `true` | yes | With the name detector running, skip transcribing speech that sounded nothing like the name while Sparky is idle. Saves most of the CPU in a room with talk and noise. |
+| `min_loudness_speaking` | `150` | yes | Same, for speaking over Sparky while it talks. Its own voice leaks back through the echo canceller at up to about 235 at the start of a sentence, so keep this above that. |
+| `whisper_model` | `"base.en"` | yes | base.en: ~0.5 s per utterance on a CPU; small.en is more accurate (~1.5 s) |
+| `whisper_device` | `"cpu"` | yes | CPU by default: it works everywhere and leaves a GPU free for other things. 'cuda' or 'auto' uses an NVIDIA GPU (needs the nvidia-cublas/cudnn wheels, see the README). cpu / auto / cuda |
+| `voice` | `"en_GB-alan-medium"` | yes | A Piper voice file from the voices folder (fastest), or 'kokoro:NAME' for a Kokoro voice (more natural, slower): kokoro:am_puck, kokoro:bm_george ... |
+| `voice_speed` | `1.0` |  | 1.1 = a little quicker; applies from the next sentence |
+| `voice_fast` | `false` | yes | Kokoro only: quantised model, about half the rendering time |
+| `speak` | `true` | yes |  |
+| `listen` | `true` | yes |  |
+| `chimes` | `true` |  |  |
+| `wake_sound` | `""` |  | Played when it hears its name: a file from sparky/sounds (wake-crystal, wake-ping, wake-holo, wake-core) or '' for the built-in two-note chime. |
+| `early_wake` | `"auto"` | yes | Acknowledge the name about a second into a sentence instead of at its end: 'auto' (only with GPU transcription), true or false. |
+| `working_sound` | `""` |  | A quiet sound while it works: think-sonar, think-heartbeat (ticks), think-reactor, think-data (loops), or '' for silence. It starts only once thinking has run this many seconds, and stops when Sparky speaks. |
+| `working_sound_after` | `2.0` |  |  |
+| `working_sound_period` | `2.0` |  |  |
+| `working_sound_volume` | `1.0` |  |  |
+| `working_sound_settle_after` | `8.0` |  | On a long job, after this many seconds the sound drops to this share of its level and stays there (0 = never settle). |
+| `working_sound_settled_volume` | `0.4` |  |  |
+| `dormant_sound` | `"drop"` |  | Played when it stops listening: a file name from sparky/sounds (console, device, standby, reactor), a synthesised one (glide, spin, drop), or ''. |

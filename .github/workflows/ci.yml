@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python compiles
+        run: python3 -m compileall -q sparky desk bin tools tests
+      - name: Shell script parses
+        run: bash -n install.sh
+      - name: Extension JavaScript parses
+        run: |
+          for f in extension/*/*.js tools/*.js; do node --check "$f"; done
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v

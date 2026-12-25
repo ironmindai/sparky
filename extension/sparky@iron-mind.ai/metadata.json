@@ -1,0 +1,8 @@
+{
+  "uuid": "sparky@iron-mind.ai",
+  "name": "Sparky",
+  "description": "Top-bar indicator and on-screen transcript for the Sparky voice assistant daemon.",
+  "shell-version": ["49", "50", "51"],
+  "version": 1,
+  "url": "https://github.com/ironmindai/sparky"
+}

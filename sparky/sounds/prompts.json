@@ -1,0 +1,13 @@
+{
+  "_about": "Prompts for tools/make-sounds.py. type: dormant | wake | think. loop: generate a seamless loop (long working sounds). seconds: length. Add your own entries.",
+  "console":      {"type": "dormant", "seconds": 1.4, "text": "Spaceship console powering down, quick descending energy drain with a soft low thump at the end, crisp sci-fi movie sound effect"},
+  "device":       {"type": "dormant", "seconds": 1.2, "text": "Short sci-fi power down sound, a small futuristic device losing power, descending electronic whine fading out, clean and subtle"},
+  "standby":      {"type": "dormant", "seconds": 1.3, "text": "Futuristic AI assistant going into standby, soft descending synthesizer tone with a gentle energy fade, elegant minimal cinematic interface sound"},
+  "wake-crystal": {"type": "wake", "seconds": 0.7, "text": "Short elegant high-pitched sci-fi activation chime, crystalline shimmer rising in pitch, futuristic AI assistant waking up, clean and bright"},
+  "wake-ping":    {"type": "wake", "seconds": 0.5, "text": "Quick bright futuristic interface power-on blip, high frequency glassy ping with a subtle rising sweep, minimal and elegant"},
+  "wake-holo":    {"type": "wake", "seconds": 0.7, "text": "Tiny holographic display switching on, airy high-pitched sparkle swell, short cinematic sci-fi user interface sound"},
+  "think-softkeys": {"type": "think", "seconds": 8, "loop": true, "text": "Soft muffled typing on a quiet laptop keyboard heard from across the room, gentle low thuds, slow relaxed irregular rhythm with pauses, warm and distant"},
+  "think-breath": {"type": "think", "seconds": 8, "loop": true, "text": "Warm soft low synthesizer pad slowly swelling and fading like calm breathing, gentle futuristic ambience, smooth, no melody, no high frequencies"},
+  "think-droplets": {"type": "think", "seconds": 8, "loop": true, "text": "Occasional soft rounded electronic droplet tones, sparse and slow with long quiet gaps between them, mellow and warm, calm futuristic interface thinking"},
+  "think-hum":    {"type": "think", "seconds": 8, "loop": true, "text": "Quiet vintage computer room tone, soft low whirr of a small motor with an occasional gentle muted tick, warm and calm, steady"}
+}

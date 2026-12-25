@@ -1,0 +1,1008 @@
+"""sparkyd: ties ears, brain and voice together and serves the UI socket.
+
+Clients (the shell extension, the `sparky` CLI) connect to
+$XDG_RUNTIME_DIR/sparky.sock and exchange JSON lines: they send commands,
+and every client receives every event.
+"""
+import asyncio
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import tomllib
+
+from .brain import Brain
+from .ears import HALLUCINATIONS, plain
+from .voice import Ambient, SentenceStream, get_sound, speakable
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+DATA = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'sparky')
+CONFIG_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'sparky')
+CONFIG = os.path.join(CONFIG_DIR, 'config.toml')
+SOCKET = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky.sock')
+
+WAKE_DATA = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'sparky', 'wake-data')
+WAKE_MODELS = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'sparky', 'wake-models')
+
+def save_clip(word, kind, pcm):
+    """Keep a clip of what a detector heard, to learn from at the next retraining (newest 80 per folder)."""
+    import numpy as np
+    folder = os.path.join(WAKE_DATA, word.replace(' ', '_'), kind)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        np.save(os.path.join(folder, f'live_{int(time.time() * 1000)}.npy'), np.frombuffer(pcm, dtype='<i2'))
+        live = sorted(f for f in os.listdir(folder) if f.startswith('live_'))
+        for old in live[:-80]:
+            os.remove(os.path.join(folder, old))
+    except OSError as e:
+        print('could not keep clip:', e, flush=True)
+
+
+def mined_count():
+    """How many live clips are waiting to be learned from: {word: {'false': n, 'positive': n}}."""
+    out = {}
+    try:
+        for word in os.listdir(WAKE_DATA):
+            for kind in ('false', 'positive'):
+                folder = os.path.join(WAKE_DATA, word, kind)
+                n = sum(f.startswith('live_') for f in os.listdir(folder)) if os.path.isdir(folder) else 0
+                if n:
+                    out.setdefault(word.replace('_', ' '), {})[kind] = n
+    except OSError:
+        pass
+    return out
+
+
+DEFAULTS = {
+    # The name it answers to, spelled the ways speech recognition tends to hear it. Add yours here;
+    # for the best results also teach the name to the trained detector (see docs/voice-training.md).
+    'wake_words': ['sparky', 'sparkie', 'sparkey', 'sparki', 'sparkee', 'spark e', 'sparkly'],
+    # near-misses of the name, accepted only as the first word of an utterance
+    'wake_words_at_start': ['sparking', 'sparkling', 'sparks', 'parky', 'starkey', 'sporky'],
+    # After Sparky asks a question, or after you say just its name, it
+    # listens this long for speech that does not start with the wake word.
+    'followup_seconds': 6,
+    # A loud sound over Sparky's speech with no words in it (a dropped tool, a
+    # cough) pauses it this long; if nothing follows, it carries on.
+    'noise_hold_seconds': 3.0,
+    # Said on their own (with or without the name), these silence Sparky and
+    # drop what it was doing. Trailing "please", "a second" etc. are ignored.
+    'stop_words': ['stop', 'stop it', 'stop that', 'stop talking', 'cancel', 'abort', 'quiet',
+                   'be quiet', 'silence', 'shush', 'shut up', 'enough', "that's enough",
+                   'never mind', 'nevermind', 'forget it', 'okay', 'ok', 'alright', 'all right',
+                   'thanks', 'thank you', 'okay thanks', 'ok thanks', 'okay thank you',
+                   'got it', 'okay stop', 'ok stop'],
+    # Like stop words, but Sparky then listens for what you say next.
+    # Words that pause Sparky and keep listening for what you say next. Empty by default: a short remark
+    # over Sparky already pauses it for noise_hold_seconds, and "stop" ends it.
+    'hold_words': [],
+    'followup': 'always',        # always | question | never: when that window opens after a reply
+    'barge_in': True,            # talking over Sparky interrupts it, no wake word needed
+    'model': '',                 # Claude model alias; empty = Claude Code's default
+    'effort': '',                # low | medium | high; empty = Claude Code's setting
+    # Browser tools (Claude in Chrome): web pages are read and driven directly
+    # instead of by screenshot and pixel clicks.
+    'chrome': True,
+    # The quietest voice it will notice, on a scale where normal speech is about
+    # 1500 and a whisper about 80. In a noisy room the bar rises by itself (2.2 times
+    # the background), so this only matters when it is quiet. Higher ignores far-away
+    # voices; lower hears you from further away or when you speak softly.
+    'min_loudness': 50,
+    # Use the name detector trained from your recordings (sparky train sparky) when it exists.
+    'wake_model': True,
+    # The face on the desktop (drawn by the extension): auto | companion | ambient | hidden.
+    # auto = a small orb in the bottom-right corner while Sparky is engaged, the whole screen
+    # after face_idle_seconds without you touching the machine, nothing otherwise.
+    'face': 'auto',
+    'face_idle_seconds': 120,
+    # The orb's colour: amber, cyan, violet, green, red, pink, white, or a hex code like "#ff8800".
+    # Applies at once (`sparky set face_color violet`).
+    'face_color': 'amber',
+    'face_renderer': 'gpu',       # gpu (a shader, sharp and light) or cairo (drawn on the processor)
+    # With the name detector running, skip transcribing speech that sounded nothing like the
+    # name while Sparky is idle. Saves most of the CPU in a room with talk and noise.
+    'skip_room_talk': True,
+    # Same, for speaking over Sparky while it talks. Its own voice leaks back through the
+    # echo canceller at up to about 235 at the start of a sentence, so keep this above that.
+    'min_loudness_speaking': 150,
+    'whisper_model': 'base.en',  # base.en: ~0.5 s per utterance on a CPU; small.en is more accurate (~1.5 s)
+    # CPU by default: it works everywhere and leaves a GPU free for other things.
+    # 'cuda' or 'auto' uses an NVIDIA GPU (needs the nvidia-cublas/cudnn wheels, see the README).
+    'whisper_device': 'cpu',     # cpu | auto | cuda
+    # A Piper voice file from the voices folder (fastest), or 'kokoro:NAME' for a
+    # Kokoro voice (more natural, slower): kokoro:am_puck, kokoro:bm_george ...
+    'voice': 'en_GB-alan-medium',
+    'voice_speed': 1.0,          # 1.1 = a little quicker; applies from the next sentence
+    'voice_fast': False,         # Kokoro only: quantised model, about half the rendering time
+    'speak': True,
+    'listen': True,
+    'chimes': True,
+    # Played when it hears its name: a file from sparky/sounds (wake-crystal,
+    # wake-ping, wake-holo, wake-core) or '' for the built-in two-note chime.
+    'wake_sound': '',
+    # Acknowledge the name about a second into a sentence instead of at its
+    # end: 'auto' (only with GPU transcription), true or false.
+    'early_wake': 'auto',
+    # A quiet sound while it works: think-sonar, think-heartbeat (ticks),
+    # think-reactor, think-data (loops), or '' for silence. It starts only once
+    # thinking has run this many seconds, and stops when Sparky speaks.
+    'working_sound': '',
+    'working_sound_after': 2.0,
+    'working_sound_period': 2.0,
+    'working_sound_volume': 1.0,
+    # On a long job, after this many seconds the sound drops to this share of
+    # its level and stays there (0 = never settle).
+    'working_sound_settle_after': 8.0,
+    'working_sound_settled_volume': 0.4,
+    # Played when it stops listening: a file name from sparky/sounds (console,
+    # device, standby, reactor), a synthesised one (glide, spin, drop), or ''.
+    'dormant_sound': 'drop',
+}
+
+# Stop words that are also just things people mutter. They silence Sparky while
+# it is talking, but do not abort a job it is quietly working on.
+ACKS = {'okay', 'ok', 'alright', 'all right', 'thanks', 'thank you', 'okay thanks', 'ok thanks',
+        'okay thank you', 'got it'}
+TRAILING = {'please', 'sparky', 'a', 'sec', 'second', 'seconds', 'minute', 'moment', 'now', 'there',
+            'mate', 'for', 'bit', 'then', 'just'}
+RESET = {'reset', 'new session', 'start over', 'start a new session', 'fresh start', 'wipe',
+         'wipe yourself', 'clear your memory', 'forget everything', 'new chat'}
+# A reset asked for in other words. Kept to short utterances, and not when
+# the "session" or "chat" is clearly something in another program.
+RESET_RE = re.compile(
+    r"\b(?:(?:new|fresh|another) (?:session|chat|conversation)|"
+    r"start (?:a |an )?(?:new|fresh) one|start (?:over|again|afresh|fresh|from scratch)|"
+    r"clean slate|reset (?:yourself|the (?:session|chat|conversation)|your memory|everything)|"
+    r"(?:forget|wipe|clear|erase) (?:this |the |our |your |all |that )?"
+    r"(?:conversation|chat|session|memory|context|everything|yourself))\b"
+    r"(?! (?:in|with|on|for|of|window|tab|to)\b)")
+SLEEP = {'go to sleep', 'stop listening', 'mute', 'mute yourself', 'sleep'}
+# Ends the conversation: no follow-up window, straight back to waiting for the name.
+DISMISS = re.compile(r"\b(that('| wi)ll be all|that s all|that is all|that's all|that will do|"
+                     r"we re done|we are done|goodbye|bye( for now)?|dismissed|go dormant)\b")
+# Picks speech back up after it was put on hold.
+RESUME = {'go on', 'continue', 'carry on', 'keep going', 'go ahead', 'resume', 'as you were',
+          'sorry go on', 'sorry continue', 'please continue', 'finish', 'you were saying',
+          'gone', 'go on then', 'go on please', 'okay go on', 'ok go on', 'yes go on',
+          'yeah go on', 'continue please', 'carry on please'}
+FILLER = {'it s', "it's", 'hey', 'hi', 'yo', 'um', 'uh', 'so', 'ok', 'okay', 'oh', 'and', 'yes', 'a', 'hay', 'hey a'}
+WAKE_UP = {'wake up', 'start listening', 'unmute', 'you can listen', 'come back'}
+
+
+RESTART_KEYS = {'model', 'effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast', 'listen',
+                'speak', 'early_wake'}
+
+
+def save_setting(key, value):
+    """Persist one scalar setting to the config file, replacing its line."""
+    text = 'true' if value is True else 'false' if value is False else \
+        json.dumps(value) if isinstance(value, str) else f'{value:g}'
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    try:
+        with open(CONFIG) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    lines = [ln for ln in lines if not re.match(rf'\s*{re.escape(key)}\s*=', ln)]
+    lines.append(f'{key} = {text}')
+    with open(CONFIG, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG, 'rb') as f:
+            cfg.update(tomllib.load(f))
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+class Sparky:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.loop = asyncio.get_running_loop()
+        self.clients = set()
+        self.history = []
+        self.state = 'starting'
+        self.muted = not cfg['listen']
+        self.hearing = False
+        self.attentive_until = 0.0
+        self.expects_answer = False
+        self.onset_in_window = False
+        self.reset_after_reply = False   # Sparky itself asked for a fresh session
+        self.floor_open = False          # a follow-up window is running
+        self.t_heard, self.t_marks = None, set()
+        self.trainer = None
+        self.level_clients = set()      # windows that asked for the live loudness stream
+        self.woke_at = 0.0
+        self.fire = None            # the detector's latest claim, waiting for the transcript to confirm it
+        self.kw = None              # (kind, time): what the word detector last did, so Whisper does not repeat it
+        self.heard_end = 0.0
+        self.woke_early = self.woke = False  # the name was acknowledged mid-utterance
+        self.ambient = Ambient()
+        self.ambient_epoch = 0      # invalidates a start that was scheduled before a stop
+        self.ambient_held = False   # silenced because he started speaking
+        self.halting = False        # a stop was requested; the job is winding down
+        self.halt_phrase = ''
+        self.on_hold = False        # speech paused mid-sentence, waiting to hear what he wants
+        self.soft_hold = False      # paused for a wordless noise; resumes by itself
+        self.hold_epoch = 0
+        self.reply_text = ''        # everything said in this turn, to recognise our own echo
+        self.sentences = SentenceStream()
+        self.voice = None
+        self.ears = None
+        words = sorted(cfg['wake_words'], key=len, reverse=True)
+        lead = r"(?:hey|hi|ok|okay|yo)?\s*"
+        self.wake = re.compile(r"\b%s(?:%s)\b(?:'s)?|^%s(?:%s)\b" % (
+            lead, '|'.join(map(re.escape, words)),
+            lead, '|'.join(map(re.escape, cfg['wake_words_at_start']))))
+        self.stop_words = {plain(w) for w in cfg['stop_words']}
+        self.hold_words = {plain(w) for w in cfg['hold_words']}
+        os.makedirs(os.path.join(DATA, 'workspace'), exist_ok=True)
+        with open(os.path.join(HERE, 'persona.md')) as f:
+            persona = f.read()
+        if os.path.isfile(os.path.join(CONFIG_DIR, 'persona.local.md')):
+            with open(os.path.join(CONFIG_DIR, 'persona.local.md')) as f:
+                persona += '\n\n' + f.read()
+        self.brain = Brain(self.on_brain, persona, cfg['model'] or None,
+                           os.path.join(DATA, 'workspace'), chrome=cfg['chrome'],
+                           effort=cfg['effort'] or None)
+        self.brain.persona_file = os.path.join(HERE, 'persona.md')
+        self.brain.persona_local = os.path.join(CONFIG_DIR, 'persona.local.md')
+
+    # -- events out ---------------------------------------------------------
+    async def emit(self, event):
+        if event['type'] in ('heard', 'reply', 'tool', 'reset', 'error', 'note'):
+            self.history = (self.history + [event])[-40:]
+        data = (json.dumps(event) + '\n').encode()
+        for w in list(self.clients):
+            if w.is_closing():
+                self.clients.discard(w)
+                continue
+            try:
+                w.write(data)
+            except Exception:  # noqa: BLE001
+                self.clients.discard(w)
+
+    async def set_state(self, state=None):
+        if state is None:
+            if self.muted:
+                state = 'muted'
+            elif self.brain.busy:
+                state = 'thinking'
+            elif self.talking():
+                state = 'speaking'
+            elif self.hearing:
+                state = 'hearing'
+            elif time.monotonic() < self.attentive_until:
+                state = 'attentive'
+            else:
+                state = 'idle'
+        if state != self.state:
+            self.state = state
+            await self.emit({'type': 'state', 'state': state})
+
+    def talking(self):
+        """Sound is actually coming out (not paused, not merely queued on hold)."""
+        return bool(self.voice and self.voice.pending and not self.voice.paused)
+
+    def is_echo(self, key):
+        """Is this 'interruption' just our own voice coming back through the mic?"""
+        words, said = key.split(), plain(self.reply_text).split()
+        if len(words) < 2:
+            return False
+        n = min(3, len(words))
+        mine = {tuple(said[i:i + n]) for i in range(len(said) - n + 1)}
+        theirs = [tuple(words[i:i + n]) for i in range(len(words) - n + 1)]
+        return sum(g in mine for g in theirs) / len(theirs) >= 0.5
+
+    def send_level(self, src, value):
+        """Live loudness for the face window, only to clients that subscribed (thread-safe)."""
+        if self.level_clients:
+            self.loop.call_soon_threadsafe(self._broadcast_level, src, value)
+
+    def _broadcast_level(self, src, value):
+        data = (json.dumps({'type': 'level', 'src': src, 'v': round(value, 3)}) + '\n').encode()
+        for w in list(self.level_clients):
+            if w.is_closing():
+                self.level_clients.discard(w)
+                continue
+            try:
+                w.write(data)
+            except Exception:  # noqa: BLE001
+                self.level_clients.discard(w)
+
+    def status(self):
+        return {'type': 'status', 'state': self.state, 'muted': self.muted,
+                'session': self.brain.session, 'ears': getattr(self.ears, 'backend', None),
+                'mic': (getattr(self.ears, 'source', None) or 'default (no echo cancelling)') if self.ears else None,
+                'voice': self.cfg['voice'] if self.voice else None,
+                'talking': bool(self.voice and self.voice.pending),   # true even while muted
+                'mined': mined_count(),
+                'face': self.cfg['face'], 'face_idle': self.cfg['face_idle_seconds'],
+                'face_renderer': self.cfg['face_renderer'], 'face_color': self.cfg['face_color'],
+                'trained': sorted(f[:-4].replace('_', ' ') for f in os.listdir(WAKE_MODELS) if f.endswith('.npz'))
+                if os.path.isdir(WAKE_MODELS) else []}
+
+    # -- speech in ----------------------------------------------------------
+    def parse(self, text):
+        """-> (addressed_to_sparky, command_text)."""
+        low = plain(text)
+        m = self.wake.search(low)
+        if not m:
+            return False, text
+        after, before = low[m.end():].strip(), low[:m.start()].strip()
+        return True, after or before
+
+    def stop_kind(self, key):
+        """'stop', 'hold' or None for a normalised utterance."""
+        words = [w for i, w in enumerate(key.split()) if i == 0 or w != key.split()[i - 1]]
+        while True:
+            phrase = ' '.join(words)
+            if phrase in self.hold_words:
+                self.halt_phrase = phrase
+                return 'hold'
+            if phrase in self.stop_words:
+                self.halt_phrase = phrase
+                return 'stop'
+            if len(words) > 1 and words[-1] in TRAILING:
+                words.pop()
+            else:
+                return None
+
+    async def on_utterance(self, text, seconds, took, info=None):
+        """One finished stretch of speech; `text` is empty if unintelligible."""
+        held = bool(self.voice and self.voice.paused)   # our own speech is paused for this
+        self.woke = self.woke_early and time.monotonic() - self.woke_at < 10   # wake sound already given?
+        self.woke_early = False
+        self.hold_epoch += 1            # whatever was pending, this utterance decides now
+        outcome = await self.consider(text, seconds, took, held, info or {})
+        self.judge_fire(text)
+        self.soft_hold = False
+        if held and self.voice.paused:
+            if outcome == 'hold':
+                self.on_hold = True         # stay quiet and listen
+            elif outcome == 'pause':        # a noise: wait a moment, then carry on
+                self.soft_hold = True
+                epoch = self.hold_epoch
+                self.loop.call_later(self.cfg['noise_hold_seconds'],
+                                     lambda: asyncio.ensure_future(self.soft_resume(epoch)))
+            elif outcome == 'resume' or not outcome:
+                self.on_hold = False
+                self.voice.resume()         # asked to go on, or it was nothing
+            else:
+                self.on_hold = False
+                self.voice.stop()
+        if not outcome:
+            await self.floor_expired()
+        if self.ambient_held:           # it was nothing: back to work, audibly
+            self.ambient_held = False
+            if not outcome and self.brain.busy:
+                self.working_sound(True, delay=0.3)
+        await self.set_state()
+
+    async def soft_resume(self, epoch):
+        """The pause for a wordless noise is over: carry on, unless something followed."""
+        if epoch != self.hold_epoch or not self.soft_hold or self.hearing:
+            return      # superseded, or he is speaking right now and that will decide
+        self.soft_hold = False
+        if self.voice and self.voice.paused:
+            print('   -> nothing followed the noise; carrying on', flush=True)
+            self.voice.resume()
+        await self.set_state()
+
+    async def consider(self, text, seconds, took, interrupting, info):
+        """Decide what an utterance means.
+
+        Returns a false value to ignore it (paused speech resumes), 'hold' to
+        stay quiet and listen, 'pause' to stay quiet briefly and then carry
+        on, 'resume' to carry on speaking, or True when Sparky acted on it
+        (paused speech is dropped)."""
+        loud = f"level {info.get('level', '?')} vs gate {info.get('gate', '?')}"
+        level, gate = info.get('level'), info.get('gate')
+        # Clearly a voice, not a blip: at least twice the bar it had to clear.
+        clear = not isinstance(level, (int, float)) or not gate or level >= 2 * gate
+        if not text:
+            if interrupting and clear and self.cfg['barge_in']:
+                # Something loud over us with no words in it: a noise, or
+                # speech too garbled to read. Go quiet for a moment. A "stop"
+                # said into that silence is heard cleanly; if nothing
+                # follows, carry on.
+                print(f'interrupt ({seconds:.1f}s audio, {loud}): loud but no words; '
+                      f"pausing {self.cfg['noise_hold_seconds']:g}s", flush=True)
+                return 'pause'
+            if interrupting:
+                print(f'interrupt ({seconds:.1f}s audio, {loud}): faint and unintelligible, carrying on', flush=True)
+            return False
+        addressed, command = self.parse(text)
+        key = plain(command)
+        if addressed or interrupting:  # journal only what was said to Sparky, never room talk
+            print(f"{'interrupt' if interrupting else 'addressed'} ({seconds:.1f}s audio, "
+                  f'{took:.2f}s to transcribe, {loud}): {text!r}', flush=True)
+        recent = self.kw and time.monotonic() - self.kw[1] < 6
+        if recent and self.kw[0] == 'resume' and not addressed and plain(text) in RESUME:
+            self.kw = None      # the word detector already carried on
+            return False
+        if not addressed and plain(text) in RESUME and (self.on_hold or self.soft_hold):
+            return 'resume'
+        if interrupting and not addressed and not self.stop_kind(key) and self.is_echo(key):
+            print('   -> our own voice coming back; carrying on', flush=True)
+            return False
+        if self.muted:
+            if addressed and key in WAKE_UP:
+                await self.set_muted(False)
+            return addressed
+        speaking = bool(self.voice and self.voice.pending)
+        attentive = self.onset_in_window or time.monotonic() < self.attentive_until
+        # Words Whisper invents from noise count for nothing unless they are a
+        # command. Over Sparky's own voice the same words are what a garbled
+        # "stop" turns into, so there a clearly loud one still counts.
+        if not addressed and not self.stop_kind(key) and plain(text) in HALLUCINATIONS:
+            if not (interrupting and clear):
+                if interrupting:
+                    print('   -> faint noise word; carrying on', flush=True)
+                return False
+        # Speech that does not name Sparky counts only when the floor is open:
+        # in the follow-up window, or when it cut in on Sparky's own speech.
+        # While Sparky is silently working, room talk is ignored.
+        open_floor = attentive or (interrupting and self.cfg['barge_in'])
+        halt = self.stop_kind(key)
+        if halt == 'stop' and recent and self.kw[0] == 'stop':
+            self.kw = None      # the word detector already acted on exactly this
+            print('   -> already handled by the word detector', flush=True)
+            return True
+        # A stop or hold word needs no name while Sparky is busy on a job.
+        halting_job = bool(halt) and self.brain.busy and self.halt_phrase not in ACKS
+        if not addressed and not open_floor and not halting_job:
+            # Say why, but never what: room talk stays out of the journal.
+            if self.brain.busy:
+                why = 'Sparky was working (needs the name)'
+            elif self.attentive_until:
+                why = f'dormant, window closed {time.monotonic() - self.attentive_until:.0f}s before it ended'
+            else:
+                why = 'dormant (needs the name)'
+            # One or two words are nearly always an attempt at the name, so
+            # their text is worth keeping; longer room talk is not recorded.
+            # Longer ones show only their loudness, plus their first words when
+            # those sound like the name, so a missed wake word can be traced.
+            words, head = len(key.split()), key.split()[:3]
+            near = any(w.startswith(('spa', 'spo', 'spi', 'spe', 'sba')) or 'ark' in w for w in head)
+            what = f' {text!r} ({loud})' if words <= 2 else \
+                f" starting {' '.join(head)!r}, possibly the name misheard ({loud})" if near else f' ({loud})'
+            print(f'ignored {words}-word utterance ({seconds:.1f}s){what}: {why}', flush=True)
+            return False
+        if interrupting and not addressed and not halt and (len(key.split()) < 3 or seconds < 1.5):
+            # He spoke over us and it came through garbled ("stop" heard as
+            # "stuff"). Never talk over him: go quiet and listen. Nothing is
+            # done with the words; "go on" picks the speech back up.
+            await self.emit({'type': 'heard', 'text': text})
+            print(f"   -> not a command; pausing {self.cfg['noise_hold_seconds']:g}s and listening", flush=True)
+            self.open_floor()
+            return 'pause'
+        if addressed and key in FILLER:
+            key = command = ''      # "it's Sparky", "hey Sparky": just the name
+        if DISMISS.search(key):
+            await self.emit({'type': 'heard', 'text': text})
+            await self.stop()
+            return True
+        if halt:
+            await self.emit({'type': 'heard', 'text': text})
+            if halt == 'hold' and not self.brain.busy:
+                # "hang on" while it is talking: keep the rest for "go on".
+                if self.voice and self.voice.speaking and not self.voice.paused:
+                    self.voice.pause()
+                self.working_sound(False)
+                self.open_floor()
+                return 'hold' if self.voice and self.voice.paused else True
+            await self.stop(dormant=halt != 'hold')
+            if halt == 'hold':
+                self.open_floor()   # "hang on" during a job: dropped, but listening
+            return True
+        if key in RESET or (len(key.split()) <= 12 and RESET_RE.search(key)):
+            await self.emit({'type': 'heard', 'text': text})
+            await self.reset()
+            return True
+        if key in SLEEP:
+            await self.emit({'type': 'heard', 'text': text})
+            await self.set_muted(True)
+            return True
+        if not key:  # just the name: open the floor
+            if speaking:
+                self.voice.stop()
+            if not self.woke:
+                self.chime('wake')
+            self.open_floor()
+            return True
+        if speaking:
+            self.voice.stop()
+        if self.brain.busy and interrupting:
+            await self.brain.interrupt()    # he cut in: drop what it was doing
+        # The name starts a request with the crystal sound (unless it already
+        # sounded mid-sentence); a follow-up, which needs no name, gets the plain tick.
+        self.chime('wake' if addressed and not self.woke else 'accept')
+        self.t_heard, self.t_marks = info.get('finished') if info else None, set()
+        self.trace('chime', f'transcribed in {took:.2f}s')
+        await self.ask(command if addressed else text, heard=text)
+        return True
+
+    def trace(self, mark, note=''):
+        """Log how long after he stopped talking something happened, once per request."""
+        if self.t_heard and mark not in self.t_marks:
+            self.t_marks.add(mark)
+            print(f'   -> {mark}: {time.monotonic() - self.t_heard:.2f}s after you stopped {note}'.rstrip(), flush=True)
+
+    def chime(self, name):
+        if self.voice and self.cfg['chimes']:
+            custom = get_sound(self.cfg.get(f'{name}_sound') or '')
+            if custom:
+                self.voice.play(custom)
+            else:
+                self.voice.chime(name)
+
+    def can_skip_transcribing(self):
+        """True while Sparky is idle and nothing is expected of it: room talk without the name can be ignored unheard."""
+        if not self.cfg['skip_room_talk'] or self.muted:
+            return False
+        busy = self.brain.busy or (self.voice and self.voice.pending) or self.on_hold or self.soft_hold \
+            or self.halting or self.floor_open or self.expects_answer or self.onset_in_window \
+            or time.monotonic() < self.attentive_until or (self.trainer and self.trainer.returncode is None)
+        return not busy
+
+    def load_heads(self):
+        """The trained detectors in use (the name and "stop"), from disk."""
+        from .wake import ACTIVE_WORDS, Head
+        heads = {}
+        if self.cfg['wake_model'] and os.path.isdir(WAKE_MODELS):
+            for name in sorted(os.listdir(WAKE_MODELS)):
+                if name.endswith('.npz'):
+                    head = Head.load(os.path.join(WAKE_MODELS, name))
+                    word = head.word or name[:-4].replace('_', ' ')
+                    if word in ACTIVE_WORDS:
+                        heads[word] = head
+        return heads
+
+    def reload_models(self):
+        """Use freshly trained detectors straight away."""
+        try:
+            heads = self.load_heads()
+            if self.ears:
+                self.ears.set_heads(heads)
+            print(f'detectors reloaded: {sorted(heads)}', flush=True)
+        except Exception as e:  # noqa: BLE001 - keep the old ones if the new ones are unreadable
+            print('could not reload detectors:', e, flush=True)
+
+    def keyword(self, word, score=0.0, clip=b''):
+        """A word taught from the user's recordings just ended on the microphone."""
+        if self.muted or self.trainer and self.trainer.returncode is None:
+            return
+        now = time.monotonic()
+        # Sparky's own voice can leak through the echo canceller, and rooms make odd noises, so
+        # a word only counts while the loudness gate says a person is actually speaking.
+        if not (self.hearing or now - self.heard_end < 1.0):
+            print(f'{word} detector fired ({score:.2f}) but nobody was speaking; ignored', flush=True)
+            return
+        self.fire = {'word': word, 'clip': clip, 't': now}      # judged when the transcript arrives
+        if word == 'sparky':
+            return self.wake_heard(score)
+        talking = bool(self.voice and (self.voice.speaking or self.voice.paused))
+        if word == 'stop' and (talking or self.brain.busy):
+            self.kw = ('stop', now)
+            print(f'word detector: stop ({score:.2f})', flush=True)
+            asyncio.ensure_future(self._kw_halt(True))
+
+    def judge_fire(self, text):
+        """Did the transcript bear out what the detector claimed? Keep the clip either way, to learn from it."""
+        fire, self.fire = self.fire, None
+        if not fire or not text or time.monotonic() - fire['t'] > 8 or not fire['clip']:
+            if fire and time.monotonic() - fire['t'] <= 8 and not text:
+                self.fire = fire        # unintelligible: wait for the next one
+            return
+        addressed, _ = self.parse(text)
+        ok = addressed if fire['word'] == 'sparky' else bool(self.stop_kind(plain(text)))
+        save_clip(fire['word'], 'positive' if ok else 'false', fire['clip'])
+        print(f"   -> {fire['word']} detector was {'right' if ok else 'wrong'}; clip kept to learn from", flush=True)
+
+    async def _kw_halt(self, dormant):
+        await self.emit({'type': 'heard', 'text': 'stop' if dormant else 'hang on'})
+        await self.stop(dormant=dormant)
+        if not dormant:
+            self.open_floor()
+
+    def wake_heard(self, score=0.0):
+        """The trained detector heard the name end: acknowledge it now, mid-sentence."""
+        if self.woke_early or self.talking():
+            return
+        self.woke_early, self.woke_at = True, time.monotonic()
+        print(f'name detector fired ({score:.2f})', flush=True)
+        asyncio.ensure_future(self.emit({'type': 'wake'}))
+        self.chime('wake')
+
+    async def on_partial(self, text):
+        """An early look at speech still in progress: acknowledge the name now."""
+        if self.muted or self.woke_early or self.talking():
+            return
+        if text and self.parse(text)[0]:
+            self.woke_early = True
+            self.chime('wake')
+
+    def working_sound(self, on, delay=None):
+        """Start (after a delay) or stop the quiet 'still working' sound."""
+        self.ambient_epoch += 1
+        if not on:
+            self.ambient_held = False
+            return self.ambient.stop()
+        epoch = self.ambient_epoch
+
+        def begin():
+            pcm = get_sound(self.cfg['working_sound'])
+            if epoch == self.ambient_epoch and pcm and self.cfg['chimes'] and self.voice \
+                    and self.brain.busy and not self.halting and not self.hearing \
+                    and not self.talking() and not self.muted:
+                self.ambient.start(pcm, self.cfg['working_sound_period'],
+                                   self.cfg['working_sound_volume'],
+                                   self.cfg['working_sound_settle_after'],
+                                   self.cfg['working_sound_settled_volume'])
+        self.loop.call_later(self.cfg['working_sound_after'] if delay is None else delay, begin)
+
+    def power_down(self):
+        """The sound of going dormant: from here on it needs its name."""
+        self.floor_open = False
+        sound = get_sound(self.cfg['dormant_sound'])
+        if self.voice and self.cfg['chimes'] and sound:
+            self.voice.play(sound)
+
+    # -- actions ------------------------------------------------------------
+    async def ask(self, text, heard=None):
+        self.floor_open = False     # the conversation goes on; no power-down
+        self.halting = False
+        self.on_hold = False
+        self.reply_text = ''
+        await self.emit({'type': 'heard', 'text': heard or text})
+        self.sentences = SentenceStream()
+        await self.brain.ask(text)
+        self.working_sound(True)
+        await self.set_state()
+
+    async def stop(self, dormant=True):
+        self.working_sound(False)
+        self.halting = self.brain.busy     # cleared when the job reports back
+        self.on_hold = False
+        self.expects_answer = False        # a stop does not open the floor
+        if self.voice:
+            self.voice.stop()
+        await self.brain.interrupt()
+        self.attentive_until = 0
+        if dormant:
+            self.power_down()
+        await self.set_state()
+
+    async def reset(self, announce=True):
+        self.working_sound(False)
+        if self.voice and announce:
+            self.voice.stop()
+        await self.brain.reset()
+        self.archive()
+        self.history = []
+        self.attentive_until = 0
+        self.reset_after_reply = False
+        await self.emit({'type': 'reset'})
+        if announce:
+            self.say(['Done.'])
+        await self.set_state()
+
+    def archive(self):
+        """Distil finished sessions into the searchable archive (`sparky history`)."""
+        def run():
+            try:
+                from . import history
+                history.sync()
+            except Exception as e:  # noqa: BLE001 - never let bookkeeping hurt the assistant
+                print('history sync failed:', e, flush=True)
+        threading.Thread(target=run, daemon=True, name='history').start()
+
+    async def train(self, words, retrain=False):
+        """Run the guided recording session; its progress goes to the extension's panel."""
+        if self.trainer and self.trainer.returncode is None:
+            return
+        words = [str(w)[:40] for w in words if str(w).strip()][:8]
+        env = {**os.environ, 'SPARKY_TRAIN_JSON': '1'}
+        self.trainer = await asyncio.create_subprocess_exec(
+            sys.executable, '-W', 'ignore', '-m', 'sparky.train_session', *words, *(['--retrain'] if retrain else []),
+            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,      # its own process group, so cancelling takes its helpers too
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        asyncio.ensure_future(self._train_events(self.trainer))
+
+    async def _train_events(self, proc):
+        async def pump():
+            while line := await proc.stdout.readline():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                await self.emit({'type': 'train', **event})
+        reader = asyncio.ensure_future(pump())
+        code = await proc.wait()        # the process ending is what counts, not the pipe closing
+        try:
+            await asyncio.wait_for(reader, 1.0)
+        except (asyncio.TimeoutError, TimeoutError):
+            reader.cancel()
+        self._kill_group(proc, signal.SIGKILL)      # nothing of it may outlive it
+        if code == 0:
+            self.reload_models()        # the new detectors take effect now
+        if code != 0:       # cancelled or crashed before it could unmute us
+            await self.set_muted(False)
+            await self.emit({'type': 'train', 'phase': 'done', 'cancelled': True})
+
+    @staticmethod
+    def _kill_group(proc, sig):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    async def train_cancel(self):
+        proc = self.trainer
+        if proc and proc.returncode is None:
+            self._kill_group(proc, signal.SIGTERM)
+            self.loop.call_later(2.0, lambda: self._kill_group(proc, signal.SIGKILL) if proc.returncode is None else None)
+
+    async def set_muted(self, on):
+        self.muted = on
+        if on:
+            self.power_down()
+        else:
+            self.chime('wake')
+        await self.set_state()
+
+    def say(self, sentences):
+        if self.voice and self.cfg['speak']:
+            self.voice.say(sentences)
+
+    # -- brain events -------------------------------------------------------
+    async def on_brain(self, e):
+        kind = e['type']
+        if kind == 'delta':
+            if self.halting:
+                return
+            self.trace('first words from Claude')
+            await self.emit(e)
+            self.reply_text += e['text']
+            self.say(self.sentences.feed(e['text']))
+        elif kind == 'tool':
+            await self.emit(e)
+        elif kind == 'done':
+            halted, self.halting = self.halting, False
+            self.working_sound(False)
+            if halted:
+                # The job he stopped has wound down: say nothing more about it
+                # and stay dormant rather than opening the floor.
+                self.sentences = SentenceStream()
+                await self.emit({'type': 'reply', 'text': '', 'error': False})
+                return await self.set_state()
+            self.say(self.sentences.flush())
+            await self.emit({'type': 'reply', 'text': e['text'], 'error': e.get('error', False)})
+            # Only a question earns an answer without the wake word; otherwise
+            # a radio or a film in the room would be taken for a command.
+            mode = self.cfg['followup']
+            self.expects_answer = mode == 'always' or \
+                (mode == 'question' and e['text'].rstrip().endswith('?'))
+            if not (self.voice and self.voice.pending):
+                if self.reset_after_reply:
+                    await self.reset(announce=False)
+                elif self.expects_answer:
+                    self.open_floor()
+            await self.set_state()
+        elif kind == 'error':
+            await self.emit(e)
+            self.chime('error')
+        elif kind == 'ready':
+            await self.emit({'type': 'note', 'text': f"session {e['session'][:8]} on {e['model']}"})
+
+    # -- threads calling in ---------------------------------------------------
+    def from_thread(self, coro):
+        asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    async def on_speaking(self, on):
+        if on:
+            self.trace('Sparky starts speaking')
+        # Quiet while talking; if it then goes back to work, the sound returns.
+        self.working_sound(not on and self.brain.busy)
+        if not on:
+            self.on_hold = False
+        if not on and self.reset_after_reply and not self.brain.busy:
+            await self.reset(announce=False)
+        elif not on and self.expects_answer and not self.brain.busy:
+            self.open_floor()
+        await self.set_state()
+
+    def open_floor(self):
+        """Accept speech without the wake word for a few seconds."""
+        self.expects_answer = False
+        self.floor_open = True
+        self.attentive_until = time.monotonic() + self.cfg['followup_seconds']
+        self.loop.call_later(self.cfg['followup_seconds'] + 0.1,
+                             lambda: asyncio.ensure_future(self.floor_expired(update=True)))
+
+    async def floor_expired(self, update=False):
+        """Close a follow-up window that ran out unused, audibly."""
+        expired = time.monotonic() >= self.attentive_until
+        if expired and self.on_hold and not self.hearing:
+            self.on_hold = False            # he never came back to it: drop the rest
+            self.expects_answer = False
+            if self.voice:
+                self.voice.stop()
+        quiet = not (self.hearing or self.brain.busy or self.talking())
+        if self.floor_open and expired and quiet:
+            self.power_down()
+        if update:
+            await self.set_state()
+
+    async def on_hearing(self, on):
+        self.hearing = on
+        if not on:
+            self.heard_end = time.monotonic()
+        if on:  # judge the window by when he started talking, not when he finished
+            self.onset_in_window = time.monotonic() < self.attentive_until
+            if self.ambient.running:    # he is speaking: go quiet at once
+                self.ambient.stop()
+                self.ambient_held = True
+        if on and self.voice and self.voice.speaking and not self.muted:
+            self.voice.pause()      # someone is talking over us: hold and listen
+        await self.set_state()
+
+    def start_speech(self):
+        """Load the speech models off the event loop; Sparky works by text meanwhile."""
+        def load():
+            try:
+                if self.cfg['speak']:
+                    from .voice import Voice, load_engine
+                    folder = os.path.join(DATA, 'voices')
+                    try:
+                        engine = load_engine(folder, self.cfg['voice'], self.cfg['voice_fast'])
+                    except Exception as e:  # noqa: BLE001 - a broken voice must not leave Sparky mute
+                        print(f"voice {self.cfg['voice']!r} failed ({e}); using {DEFAULTS['voice']}", flush=True)
+                        engine = load_engine(folder, DEFAULTS['voice'])
+                    self.voice = Voice(engine, lambda on: self.from_thread(self.on_speaking(on)),
+                                       lambda: self.from_thread(self.set_state()),
+                                       speed=lambda: self.cfg['voice_speed'],
+                                       on_level=lambda v: self.send_level('out', v))
+                if self.cfg['listen'] is not None:
+                    from .ears import Ears
+                    heads = {}
+                    if self.cfg['wake_model'] and os.path.isdir(WAKE_MODELS):
+                        from .wake import Head
+                        heads = self.load_heads()
+                    self.ears = Ears(
+                        lambda *a: self.from_thread(self.on_utterance(*a)),
+                        lambda on: self.from_thread(self.on_hearing(on)),
+                        self.cfg['whisper_model'], self.cfg['whisper_device'],
+                        is_speaking=self.talking,
+                        on_partial=lambda text: self.from_thread(self.on_partial(text)),
+                        early=self.cfg['early_wake'],
+                        min_rms=self.cfg['min_loudness'], speak_rms=self.cfg['min_loudness_speaking'],
+                        on_level=lambda v: self.send_level('in', v),
+                        skip_check=self.can_skip_transcribing,
+                        wake_heads=heads, on_wake=lambda word, score, clip: self.loop.call_soon_threadsafe(self.keyword, word, score, clip))
+                    self.ears.start()
+                    self.ears.ready.wait(300)
+                self.from_thread(self.emit({'type': 'note', 'text': f'speech ready: {getattr(self.ears, "backend", None)}'}))
+                self.from_thread(self.set_state())
+            except Exception as e:  # noqa: BLE001
+                self.from_thread(self.emit({'type': 'error', 'text': f'speech unavailable: {e}'}))
+        import threading
+        threading.Thread(target=load, daemon=True, name='speech-loader').start()
+
+    # -- socket -------------------------------------------------------------
+    async def client(self, reader, writer):
+        self.clients.add(writer)
+        try:
+            writer.write((json.dumps(self.status()) + '\n').encode())
+            for event in self.history:
+                writer.write((json.dumps({**event, 'replay': True}) + '\n').encode())
+            while line := await reader.readline():
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                cmd = msg.get('cmd')
+                if cmd == 'ask' and msg.get('text'):
+                    if self.voice:
+                        self.voice.stop()
+                    await self.ask(msg['text'])
+                elif cmd == 'say' and msg.get('text'):
+                    stream = SentenceStream()   # sentence by sentence: one long render delays the first word
+                    self.say(stream.feed(msg['text']) + stream.flush())
+                elif cmd == 'fire':
+                    # For testing without a voice: act as if a detector had just fired.
+                    await self.on_hearing(True)
+                    await asyncio.sleep(0.2)
+                    self.keyword(msg.get('word', 'sparky'), float(msg.get('score', 0.95)), b'\x01\x00' * 16000)
+                    await asyncio.sleep(0.2)
+                    await self.on_hearing(False)
+                elif cmd == 'face' and msg.get('mode') in ('auto', 'companion', 'ambient', 'hidden', 'away'):
+                    mode = msg['mode']
+                    if mode != 'away':          # "away" is for now only; the rest is remembered
+                        self.cfg['face'] = mode
+                        save_setting('face', mode)
+                    await self.emit({'type': 'face', 'mode': mode, 'idle': self.cfg['face_idle_seconds']})
+                elif cmd == 'subscribe':
+                    if msg.get('levels'):
+                        self.level_clients.add(writer)
+                elif cmd == 'stop':
+                    await self.stop()
+                elif cmd == 'train':
+                    await self.train(msg.get('words') or ['sparky', 'stop'], retrain=bool(msg.get('retrain')))
+                elif cmd == 'train_cancel':
+                    await self.train_cancel()
+                elif cmd == 'reset':
+                    if msg.get('after_reply') and self.brain.busy:
+                        self.reset_after_reply = True
+                    else:
+                        await self.reset()
+                elif cmd == 'mute':
+                    await self.set_muted(bool(msg.get('on', True)))
+                elif cmd == 'set' and msg.get('key') in self.cfg:
+                    key, old = msg['key'], self.cfg[msg['key']]
+                    value = msg.get('value')
+                    try:
+                        if isinstance(old, bool):
+                            value = str(value).lower() in ('1', 'true', 'yes', 'on')
+                        elif isinstance(old, (int, float)):
+                            value = float(value)
+                        elif isinstance(old, list):
+                            raise ValueError('edit lists in the config file')
+                        self.cfg[key] = value
+                        save_setting(key, value)
+                        reply = f'{key} = {value!r}' + (' (takes effect at the next restart)' if key in RESTART_KEYS else '')
+                        if key.startswith('face'):
+                            await self.emit({'type': 'face', 'mode': self.cfg['face'], 'idle': self.cfg['face_idle_seconds'],
+                                             'color': self.cfg['face_color']})
+                    except ValueError as e:
+                        reply = f'cannot set {key}: {e}'
+                    writer.write((json.dumps({'type': 'note', 'text': reply}) + '\n').encode())
+                elif cmd == 'hear':
+                    # For testing without a microphone: behave exactly as if
+                    # this had just been said aloud.
+                    await self.on_hearing(True)
+                    await asyncio.sleep(0.4)
+                    await self.on_hearing(False)
+                    await self.on_utterance(msg.get('text', ''), float(msg.get('seconds', 1.0)), 0.0,
+                                            {'level': 'test', 'gate': 'test', 'finished': time.monotonic()})
+                elif cmd == 'status':
+                    writer.write((json.dumps(self.status()) + '\n').encode())
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            self.clients.discard(writer)
+            self.level_clients.discard(writer)
+            writer.close()
+
+
+async def main():
+    sparky = Sparky(load_config())
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+    server = await asyncio.start_unix_server(sparky.client, SOCKET)
+    os.chmod(SOCKET, 0o600)
+    await sparky.brain.start()
+    sparky.start_speech()
+    sparky.archive()
+    await sparky.set_state()
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        await sparky.brain.stop()
+
+
+if __name__ == '__main__':
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
