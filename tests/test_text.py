@@ -10,12 +10,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from desk import keys                      # noqa: E402
-from sparky import ears, history           # noqa: E402
+from sparky import daemon, ears, history   # noqa: E402
 
 
 class SpeechText(unittest.TestCase):
     def test_plain_collapses_case_punctuation_and_space(self):
         self.assertEqual(ears.plain("  Hey,   SPARKY!  "), ears.plain("hey sparky"))
+
+    def test_stop_is_confirmed_only_as_a_whole_word(self):
+        for said in ('Stop.', 'No, stop.', 'Sparky stop', 'stop stop', 'Stop the print!'):
+            self.assertTrue(daemon.says_stop(ears.plain(said)), said)
+        for said in ('', 'It stopped.', 'unstoppable', 'It runs non-stop.', 'nonstop', 'the next step'):
+            self.assertFalse(daemon.says_stop(ears.plain(said)), said)
 
     def test_impossible_transcripts_are_rejected(self):
         # a half-second clip cannot contain a dozen words: Whisper made it up

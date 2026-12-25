@@ -177,7 +177,13 @@ RESUME = {'go on', 'continue', 'carry on', 'keep going', 'go ahead', 'resume', '
 FILLER = {'it s', "it's", 'hey', 'hi', 'yo', 'um', 'uh', 'so', 'ok', 'okay', 'oh', 'and', 'yes', 'a', 'hay', 'hey a'}
 
 
-RESTART_KEYS = {'model', 'effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast',
+def says_stop(key):
+    """Is "stop" one of the words of a normalised utterance? "non-stop" (plain() gives "non stop") is not."""
+    words = key.split()
+    return any(w == 'stop' and words[i - 1:i] != ['non'] for i, w in enumerate(words))
+
+
+RESTART_KEYS = {'model','effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast',
                 'speak', 'early_wake'}
 
 
@@ -232,7 +238,7 @@ class Sparky:
         self.level_clients = set()      # windows that asked for the live loudness stream
         self.woke_at = 0.0
         self.fire = None            # the detector's latest claim, waiting for the transcript to confirm it
-        self.kw = None              # (kind, time): what the word detector last did, so Whisper does not repeat it
+        self.kw = None              # (kind, time): what the word detector last did ('stop?': waiting for the words)
         self.heard_end = 0.0
         self.woke_early = self.woke = False  # the name was acknowledged mid-utterance
         self.ambient = Ambient()
@@ -417,6 +423,10 @@ class Sparky:
         (paused speech is dropped)."""
         loud = f"level {info.get('level', '?')} vs gate {info.get('gate', '?')}"
         level, gate = info.get('level'), info.get('gate')
+        claimed = False
+        if self.kw and self.kw[0] == 'stop?':
+            claimed = time.monotonic() - self.kw[1] < 6
+            self.kw = None      # a claim is about this utterance only
         # Clearly a voice, not a blip: at least twice the bar it had to clear.
         clear = not isinstance(level, (int, float)) or not gate or level >= 2 * gate
         if not text:
@@ -447,6 +457,10 @@ class Sparky:
             return False
         if self.quiet or self.deaf:
             return addressed
+        if claimed and says_stop(plain(text)):
+            print('   -> stop confirmed by the words', flush=True)
+            await self._kw_halt(True)
+            return True
         speaking = bool(self.voice and self.voice.pending)
         attentive = self.onset_in_window or time.monotonic() < self.attentive_until
         # Words Whisper invents from noise count for nothing unless they are a
@@ -596,10 +610,14 @@ class Sparky:
         if word == 'sparky':
             return self.wake_heard(score)
         talking = bool(self.voice and (self.voice.speaking or self.voice.paused))
-        if word == 'stop' and (talking or self.brain.busy):
+        if word == 'stop' and talking:
             self.kw = ('stop', now)
             print(f'word detector: stop ({score:.2f})', flush=True)
             asyncio.ensure_future(self._kw_halt(True))
+        elif word == 'stop' and self.brain.busy and not self.halting:
+            # Working silently, Whisper hears clearly, and room talk fools the detector: let the words decide.
+            self.kw = ('stop?', now)
+            print(f'word detector: stop ({score:.2f}), waiting for the words', flush=True)
 
     def judge_fire(self, text):
         """Did the transcript bear out what the detector claimed? Keep the clip either way, to learn from it."""
