@@ -8,7 +8,7 @@
 | `desk/`, `bin/desk`, `extension/desk@iron-mind.ai/`, `skill/desk/` | The desktop-control toolkit |
 | `extension/sparky@iron-mind.ai/` | The shell extension: `extension.js`, `face.js` (Cairo orb), `face-gpu.js` (shader orb) |
 | `bin/sparky` | The command-line client (system Python, no dependencies) |
-| `tools/` | `face-lab.js` (orb test window), `face-bench*.js` (frame cost), `gen-config-docs.py`, `make-sounds.py` |
+| `tools/` | `face-lab.js` (orb test window), `face-bench*.js` (frame cost), `render-images.js` (README images), `gen-config-docs.py`, `make-sounds.py` |
 | `tests/` | Unit tests that need no audio hardware or desktop |
 | `docs/` | These documents. `docs/configuration.md` and `config.example.toml` are generated |
 
@@ -19,6 +19,7 @@ python3 -m unittest discover -s tests          # unit tests
 python3 tools/gen-config-docs.py                # after changing DEFAULTS in sparky/daemon.py
 gjs -m tools/face-lab.js speaking               # the orb in a window (keys 1-7 change state, p pulses)
 gjs -m tools/face-bench.js                      # real painted cost per frame
+gjs -m tools/render-images.js docs/images        # re-render the orb images used in the README
 journalctl --user -u sparky -f                  # the daemon
 sparky hear "Sparky what time is it"            # inject speech without a microphone
 ```

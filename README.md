@@ -8,6 +8,9 @@ out loud in a natural voice. A glowing orb on your desktop shows when it is list
 Everything that can run locally does: speech recognition, speech synthesis and the wake word. There is no
 extra API bill; it uses your Claude Code login.
 
+![The orb idling, listening, thinking and speaking](docs/images/orb-states.png)
+*The orb's four states: idle, listening, thinking, speaking. This image is rendered from the same drawing code the extension uses; on screen the extension draws it on the GPU, sharper and at 60 frames a second.*
+
 - **Hands-free and always on.** Wake word, follow-up conversation without repeating the name, stop words,
   and talking over it to interrupt. Echo cancellation means it does not hear itself or your music.
 - **Full control of the machine.** It runs Claude Code with the shell and the bundled
