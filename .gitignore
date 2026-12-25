@@ -8,7 +8,6 @@ sparky/wake/*.onnx
 sparky/wake/*.part
 
 # Generated sound effects and anything personal
-sparky/sounds/*.raw
 *.npy
 *.npz
 wake-data/

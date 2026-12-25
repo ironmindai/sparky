@@ -129,14 +129,14 @@ DEFAULTS = {
     'chimes': True,
     # Played when it hears its name: a file from sparky/sounds (wake-crystal,
     # wake-ping, wake-holo, wake-core) or '' for the built-in two-note chime.
-    'wake_sound': '',
+    'wake_sound': 'wake-crystal',
     # Acknowledge the name about a second into a sentence instead of at its
     # end: 'auto' (only with GPU transcription), true or false.
     'early_wake': 'auto',
     # A quiet sound while it works: think-sonar, think-heartbeat (ticks),
     # think-reactor, think-data (loops), or '' for silence. It starts only once
     # thinking has run this many seconds, and stops when Sparky speaks.
-    'working_sound': '',
+    'working_sound': 'think-softkeys',
     'working_sound_after': 2.0,
     'working_sound_period': 2.0,
     'working_sound_volume': 1.0,
@@ -146,7 +146,7 @@ DEFAULTS = {
     'working_sound_settled_volume': 0.4,
     # Played when it stops listening: a file name from sparky/sounds (console,
     # device, standby, reactor), a synthesised one (glide, spin, drop), or ''.
-    'dormant_sound': 'drop',
+    'dormant_sound': 'console',
 }
 
 # Stop words that are also just things people mutter. They silence Sparky while

@@ -39,12 +39,12 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `quiet_hours` | `""` |  | Quiet: times when it does not listen at all, not even for its name, and makes no sound. Write the hours as 22:00-07:00 (several: "22:00-07:00, 13:00-14:30"); empty means no schedule. `quiet_days` limits the schedule to some days ("mon-fri", "sat,sun"); a window belongs to the day it starts on. Quiet can also be switched from the top-bar menu or `sparky quiet on/off/for 2h`. |
 | `quiet_days` | `""` |  |  |
 | `chimes` | `true` |  |  |
-| `wake_sound` | `""` |  | Played when it hears its name: a file from sparky/sounds (wake-crystal, wake-ping, wake-holo, wake-core) or '' for the built-in two-note chime. |
+| `wake_sound` | `"wake-crystal"` |  | Played when it hears its name: a file from sparky/sounds (wake-crystal, wake-ping, wake-holo, wake-core) or '' for the built-in two-note chime. |
 | `early_wake` | `"auto"` | yes | Acknowledge the name about a second into a sentence instead of at its end: 'auto' (only with GPU transcription), true or false. |
-| `working_sound` | `""` |  | A quiet sound while it works: think-sonar, think-heartbeat (ticks), think-reactor, think-data (loops), or '' for silence. It starts only once thinking has run this many seconds, and stops when Sparky speaks. |
+| `working_sound` | `"think-softkeys"` |  | A quiet sound while it works: think-sonar, think-heartbeat (ticks), think-reactor, think-data (loops), or '' for silence. It starts only once thinking has run this many seconds, and stops when Sparky speaks. |
 | `working_sound_after` | `2.0` |  |  |
 | `working_sound_period` | `2.0` |  |  |
 | `working_sound_volume` | `1.0` |  |  |
 | `working_sound_settle_after` | `8.0` |  | On a long job, after this many seconds the sound drops to this share of its level and stays there (0 = never settle). |
 | `working_sound_settled_volume` | `0.4` |  |  |
-| `dormant_sound` | `"drop"` |  | Played when it stops listening: a file name from sparky/sounds (console, device, standby, reactor), a synthesised one (glide, spin, drop), or ''. |
+| `dormant_sound` | `"console"` |  | Played when it stops listening: a file name from sparky/sounds (console, device, standby, reactor), a synthesised one (glide, spin, drop), or ''. |
