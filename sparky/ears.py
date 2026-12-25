@@ -3,6 +3,7 @@
 Nothing leaves the machine: audio is transcribed locally and only the text of
 an utterance addressed to Sparky is ever passed on.
 """
+import array
 import collections
 import glob
 import os
@@ -31,6 +32,16 @@ def plausible(text, seconds):
     return len(text.split()) <= 2 + 5 * seconds
 
 
+def loudness(frames, seconds=1.0, percentile=85):
+    """How loud the last `seconds` of a run of frames were: a high percentile of
+    the per-frame RMS (int16), so the pause around a short word does not dilute it."""
+    levels = []
+    for frame in list(frames)[-int(seconds * 1000 // FRAME_MS):]:
+        samples = array.array('h', frame)
+        levels.append((sum(s * s for s in samples) / len(samples)) ** 0.5)
+    return sorted(levels)[len(levels) * percentile // 100] if levels else 0.0
+
+
 class Segmenter:
     """Cuts a stream of 30 ms frames into utterances.
 
@@ -40,7 +51,7 @@ class Segmenter:
     follow forever; a person addressing the machine is louder than the room.
     """
 
-    def __init__(self, vad_level=2, end_silence_ms=750, max_seconds=12, min_rms=120, ratio=2.2, speak_rms=300):
+    def __init__(self, vad_level=2, end_silence_ms=900, max_seconds=60, min_rms=120, ratio=2.2, speak_rms=300):
         import webrtcvad
         self.vad = webrtcvad.Vad(vad_level)
         self.end_frames = end_silence_ms // FRAME_MS
@@ -105,7 +116,8 @@ class Segmenter:
 class Ears(threading.Thread):
     def __init__(self, on_utterance, on_hearing=lambda on: None, model='small.en', device='auto',
                  hint=None, is_speaking=lambda: False, mic_target='sparky_mic',
-                 on_partial=None, early='auto', wake_heads=None, on_wake=None, on_level=None, skip_check=None, **segmenter):
+                 on_partial=None, early='auto', wake_heads=None, on_wake=None, on_level=None, skip_check=None,
+                 detector_min_loudness=200, **segmenter):
         super().__init__(daemon=True, name='ears')
         self.on_utterance = on_utterance
         self.on_hearing = on_hearing
@@ -124,6 +136,7 @@ class Ears(threading.Thread):
         # A keyword spotter taught from the user's own recordings (sparky/wake.py):
         # it hears the name the moment it ends, without waiting for the sentence or Whisper.
         self.wake_heads, self.on_wake = wake_heads, on_wake
+        self.detector_min_loudness = detector_min_loudness  # a detector hit on quieter sound does not count; 0 = off
         self.on_level = on_level        # microphone loudness, every 30 ms frame
         self.skip_check = skip_check    # may idle room talk be dropped unheard when the name detector heard nothing?
         self.name_peak = 0.0            # highest 'sparky' score during the utterance in progress
@@ -253,6 +266,16 @@ class Ears(threading.Thread):
                     '--format', 's16', '--raw', '-']
         return ['arecord', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', str(RATE), '-c', '1']
 
+    def _detector_hit(self, word, score):
+        """Pass a detector hit on, unless the sound it fired on was near-silence."""
+        if self.detector_min_loudness:
+            level = loudness(self.ring)
+            if level < self.detector_min_loudness:
+                print(f'{word} detector fired ({score:.2f}) on quiet sound '
+                      f'(level {int(level)} < {self.detector_min_loudness:g}); ignored', flush=True)
+                return
+        self.on_wake(word, score, b''.join(self.ring))
+
     def _listen(self, mic, seg):
         was_active = False
         early = self.early if self.early == 'auto' else str(self.early).lower() in ('true', '1', 'yes', 'on')
@@ -267,7 +290,9 @@ class Ears(threading.Thread):
             if self.detector and not self.paused:
                 try:
                     for word, _, score in self.detector.feed(frame):
-                        self.on_wake(word, score, b''.join(self.ring))
+                        self._detector_hit(word, score)
+                    # Counted however quiet it was: a name too quiet for the detector gate
+                    # must still be transcribed (see skip_check below), not dropped unheard.
                     self.name_peak = max(self.name_peak, self.detector.scores.get('sparky', 0.0))
                 except Exception as e:  # noqa: BLE001
                     print('wake detector error:', e, flush=True)

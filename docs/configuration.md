@@ -23,6 +23,7 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `effort` | `""` | yes | low / medium / high; empty = Claude Code's setting |
 | `chrome` | `true` | yes | Browser tools (Claude in Chrome): web pages are read and driven directly instead of by screenshot and pixel clicks. |
 | `min_loudness` | `50` | yes | The quietest voice it will notice, on a scale where normal speech is about 1500 and a whisper about 80. In a noisy room the bar rises by itself (2.2 times the background), so this only matters when it is quiet. Higher ignores far-away voices; lower hears you from further away or when you speak softly. |
+| `detector_min_loudness` | `200` | yes | The name and "stop" detectors trained from your recordings tend to misfire on near-silence, so a hit counts only if the sound it fired on was at least this loud (same scale as min_loudness). Quieter speech is still listened to and understood from its words. 0 turns this off. |
 | `wake_model` | `true` | yes | Use the name detector trained from your recordings (sparky train sparky) when it exists. |
 | `face` | `"auto"` |  | The face on the desktop (drawn by the extension): auto / companion / ambient / hidden. auto = a small orb in the bottom-right corner while Sparky is engaged, the whole screen after face_idle_seconds without you touching the machine, nothing otherwise. |
 | `face_idle_seconds` | `120` |  |  |

@@ -94,6 +94,10 @@ DEFAULTS = {
     # the background), so this only matters when it is quiet. Higher ignores far-away
     # voices; lower hears you from further away or when you speak softly.
     'min_loudness': 50,
+    # The name and "stop" detectors trained from your recordings tend to misfire on near-silence, so a
+    # hit counts only if the sound it fired on was at least this loud (same scale as min_loudness).
+    # Quieter speech is still listened to and understood from its words. 0 turns this off.
+    'detector_min_loudness': 200,
     # Use the name detector trained from your recordings (sparky train sparky) when it exists.
     'wake_model': True,
     # The face on the desktop (drawn by the extension): auto | companion | ambient | hidden.
@@ -191,7 +195,7 @@ def says_stop(key):
     return any(w == 'stop' and words[i - 1:i] != ['non'] for i, w in enumerate(words))
 
 
-RESTART_KEYS = {'model','effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast',
+RESTART_KEYS = {'model','effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'detector_min_loudness', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast',
                 'speak', 'early_wake'}
 
 
@@ -626,13 +630,13 @@ class Sparky:
         self.fire = {'word': word, 'clip': clip, 't': now}      # judged when the transcript arrives
         if word == 'sparky':
             return self.wake_heard(score)
-        talking = bool(self.voice and (self.voice.speaking or self.voice.paused))
-        if word == 'stop' and talking:
+        # Only speech he can hear drowns out the words: queued or rendering speech does not.
+        if word == 'stop' and self.voice and self.voice.audible:
             self.kw = ('stop', now)
             print(f'word detector: stop ({score:.2f})', flush=True)
             asyncio.ensure_future(self._kw_halt(True))
-        elif word == 'stop' and self.brain.busy and not self.halting:
-            # Working silently, Whisper hears clearly, and room talk fools the detector: let the words decide.
+        elif word == 'stop' and (self.brain.busy and not self.halting or self.voice and self.voice.speaking):
+            # Working or about to speak, still silent: Whisper hears clearly, and room talk fools the detector: let the words decide.
             self.kw = ('stop?', now)
             print(f'word detector: stop ({score:.2f}), waiting for the words', flush=True)
 
@@ -1119,6 +1123,7 @@ class Sparky:
                     min_rms=self.cfg['min_loudness'], speak_rms=self.cfg['min_loudness_speaking'],
                     on_level=lambda v: self.send_level('in', v),
                     skip_check=self.can_skip_transcribing,
+                    detector_min_loudness=self.cfg['detector_min_loudness'],
                     wake_heads=heads, on_wake=lambda word, score, clip: self.loop.call_soon_threadsafe(self.keyword, word, score, clip))
                 self.ears.paused = self.quiet
                 self.ears.start()

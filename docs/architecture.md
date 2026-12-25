@@ -51,8 +51,9 @@ Sparky talking and you start talking: it pauses. When you finish:
 - anything else (a cough, "so", a short remark) lets it carry on after `noise_hold_seconds`;
 - a silent job is ended only by "stop".
 
-Detectors count only while the loudness gate hears a person speaking. A "stop" detector hit is immediate while
-Sparky is speaking; while it is working silently, the hit ends the job only once the transcript of the same
+Detectors count only while the loudness gate hears a person speaking, and only when the last second of sound they
+fired on was itself loud enough (`detector_min_loudness`, separate from the listening gate `min_loudness`). A "stop"
+detector hit is immediate while Sparky is speaking; while it is working silently, the hit ends the job only once the transcript of the same
 utterance contains the word "stop". Each hit is checked against the transcript: right hits and wrong hits are kept as clips
 (`wake-data/<word>/positive|false/live_*.npy`, newest 80) and **Retrain from my room** learns from them. While
 idle, speech that scored under 0.3 on the name detector is not transcribed at all (`skip_room_talk`).

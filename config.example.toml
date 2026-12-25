@@ -49,6 +49,11 @@
 # when you speak softly.
 # min_loudness = 50   # restart to apply
 
+# The name and "stop" detectors trained from your recordings tend to misfire on near-silence, so a 
+# hit counts only if the sound it fired on was at least this loud (same scale as min_loudness). 
+# Quieter speech is still listened to and understood from its words. 0 turns this off.
+# detector_min_loudness = 200   # restart to apply
+
 # Use the name detector trained from your recordings (sparky train sparky) when it exists.
 # wake_model = true   # restart to apply
 

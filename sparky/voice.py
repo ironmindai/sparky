@@ -256,6 +256,7 @@ class Voice:
         self._count = 0     # items of this generation not yet finished
         self._texts = 0     # of those, how many are speech
         self._owed = False  # speech was queued: on_speaking(False) is owed when it ends
+        self.audible = False    # speech has started to sound (a pause keeps it; more may still be rendering)
         self._player = None
         self._cut = None     # (player, when) for the one pause() killed, as opposed to stop()
         self._lock = threading.Lock()
@@ -290,6 +291,7 @@ class Voice:
             old = self._gen
             self._gen += 1
             self._count = self._texts = 0
+            self.audible = False
             if self._player and self._player.poll() is None:
                 self._player.kill()
         self._go.set()
@@ -364,6 +366,8 @@ class Voice:
                         ['aplay', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', str(rate), '-c', '1'],
                         stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
                     began = time.monotonic()
+                    if meter:           # speech, not an effect
+                        self.audible = True
                 try:
                     player.stdin.write(pcm[offset:])
                 except BrokenPipeError:
@@ -415,6 +419,8 @@ class Voice:
                     self._count -= 1
                     if kind == 'text':
                         self._texts -= 1
+                if self._texts == 0:
+                    self.audible = False
                 ended = self._owed and self._texts == 0
                 if ended:
                     self._owed = False
