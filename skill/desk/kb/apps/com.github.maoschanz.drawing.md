@@ -16,3 +16,4 @@ Verified 2026-12-24, version from Ubuntu 26.04 archive.
 - Whole-picture recipe that worked: generate points per colour with a script, then per colour: open palette, `act` the colour, Escape, `desk stroke -`.
 - Undo `ctrl+z` (one shape, segment or stroke per press), redo `ctrl+shift+z`. Repeating undo back to the start is the quickest way to wipe the canvas.
 - Tool size spin button in the bottom bar: not tried.
+- Verified 2026-12-25: the Pencil smooths its path, so long straight runs drawn with `desk stroke` come out slightly bowed. Use the Line tool with `desk drag` for straight edges (a five-drag pentagram came out clean) and keep the Pencil for curves such as a circle.
