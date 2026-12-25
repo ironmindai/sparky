@@ -4,6 +4,8 @@ Nothing leaves the machine: audio is transcribed locally and only the text of
 an utterance addressed to Sparky is ever passed on.
 """
 import collections
+import glob
+import os
 import re
 import subprocess
 import threading
@@ -108,6 +110,7 @@ class Ears(threading.Thread):
         self.on_utterance = on_utterance
         self.on_hearing = on_hearing
         self.model_name, self.device = model, device
+        self.parakeet = False            # set once Parakeet has actually loaded
         self.hint = hint
         self.is_speaking = is_speaking   # true while Sparky itself is talking
         self.mic_target = mic_target
@@ -146,8 +149,35 @@ class Ears(threading.Thread):
                     except OSError:
                         pass
 
+    def _load_parakeet(self):
+        """A transcribe.cpp session on a .gguf model: by default the Parakeet the Handy app downloaded."""
+        import numpy as np
+        import transcribe_cpp
+        if self.model_name == 'parakeet':
+            data = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
+            found = sorted(glob.glob(os.path.join(glob.escape(data), 'com.pais.handy/models/parakeet*.gguf')))
+            if not found:
+                raise FileNotFoundError(f'no parakeet*.gguf in {data}/com.pais.handy/models')
+            path = found[-1]
+        else:
+            path = os.path.expanduser(self.model_name)
+        # The library logs many debug lines per utterance; keep only its errors (level 3).
+        transcribe_cpp.set_log_callback(
+            lambda level, msg: print(f'transcribe.cpp: {msg.rstrip()}', flush=True) if level == 3 else None)
+        session = transcribe_cpp.Model(path, backend='cpu').session(n_threads=min(4, os.cpu_count() or 4))
+        session.run(np.zeros(RATE, dtype=np.float32))  # warm-up
+        self.parakeet = True
+        self.backend = f'{os.path.splitext(os.path.basename(path))[0]} on cpu'
+        return session
+
     def _load(self):
         import numpy as np
+        if self.model_name == 'parakeet' or self.model_name.endswith('.gguf'):
+            try:
+                return self._load_parakeet()
+            except Exception as e:  # noqa: BLE001 - no file or package, bad model: never end up deaf
+                print(f'parakeet unavailable, using whisper base.en: {str(e)[:200]}', flush=True)
+                self.model_name = 'base.en'
         from faster_whisper import WhisperModel
         if self.device in ('auto', 'cuda'):
             self._preload_cuda()
@@ -166,6 +196,9 @@ class Ears(threading.Thread):
     def transcribe(self, pcm, fast=False):
         import numpy as np
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if self.parakeet:    # no beam size, hotwords or no-speech score to work with
+            text = self.model.run(audio).text.strip()
+            return text if plausible(text, len(audio) / RATE) else ''
         segments, _ = self.model.transcribe(
             audio, language='en' if self.model_name.endswith('.en') else None,
             beam_size=1 if fast else 2,

@@ -29,7 +29,8 @@ usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; cat <<'EOF'
 
 Options:
   --voice kokoro|piper     speech voice (default kokoro: more natural, ~450 MB; piper: ~60 MB, plainer)
-  --whisper MODEL          speech recognition model (default base.en; small.en is more accurate but slower on a CPU)
+  --whisper MODEL          speech recognition model (default base.en; small.en is more accurate but slower on a CPU;
+                           parakeet, or a path to a .gguf model, uses NVIDIA Parakeet instead of Whisper)
   --gpu                    install the NVIDIA libraries and let Whisper use a GPU (default: CPU only)
   --no-service             do not install or start the systemd user services
   --no-extensions          do not install the GNOME Shell extensions (no top-bar menu, no on-screen face)
@@ -166,6 +167,9 @@ if [ ! -x "$VENV/bin/python" ]; then
 fi
 PKGS=(faster-whisper piper-tts kokoro-onnx webrtcvad-wheels numpy)
 [ "$GPU" = 1 ] && PKGS+=(nvidia-cublas-cu12 nvidia-cudnn-cu12)
+# faster-whisper stays installed either way: it is the fallback if Parakeet cannot load
+PARAKEET=0
+case $WHISPER in parakeet|*.gguf) PARAKEET=1; PKGS+=('transcribe-cpp==0.6.*') ;; esac
 if have uv; then
     run uv pip install --python "$VENV/bin/python" "${PKGS[@]}"
 else
@@ -186,10 +190,19 @@ if [ "$VOICE" = kokoro ]; then
     done
 fi
 [ "$WAKE" = 0 ] || run "$VENV/bin/python" -W ignore -m sparky.wake
-run "$VENV/bin/python" -W ignore -c "
+if [ "$PARAKEET" = 1 ]; then      # nothing to download: the model file is Handy's, or your own
+    if [ "$WHISPER" = parakeet ]; then
+        compgen -G "$DATA_HOME/com.pais.handy/models/parakeet*.gguf" >/dev/null ||
+            warn "no Parakeet model from Handy found; download one in Handy, or Sparky falls back to Whisper base.en"
+    else
+        [ -f "${WHISPER/#\~/$HOME}" ] || warn "$WHISPER not found; Sparky falls back to Whisper base.en"
+    fi
+else
+    run "$VENV/bin/python" -W ignore -c "
 from faster_whisper import WhisperModel
 WhisperModel('$WHISPER', device='cpu', compute_type='int8')
 print('speech recognition model ready: $WHISPER')"
+fi
 
 # ---------------------------------------------------------------------------------------------------
 say "Settings ($CONF)"

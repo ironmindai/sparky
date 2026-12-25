@@ -111,6 +111,7 @@ DEFAULTS = {
     # Same, for speaking over Sparky while it talks. Its own voice leaks back through the
     # echo canceller at up to about 235 at the start of a sentence, so keep this above that.
     'min_loudness_speaking': 150,
+    # 'parakeet' (or a path to a .gguf model) reuses the Handy app's Parakeet model instead, on the CPU.
     'whisper_model': 'base.en',  # base.en: ~0.5 s per utterance on a CPU; small.en is more accurate (~1.5 s)
     # CPU by default: it works everywhere and leaves a GPU free for other things.
     # 'cuda' or 'auto' uses an NVIDIA GPU (needs the nvidia-cublas/cudnn wheels, see the README).

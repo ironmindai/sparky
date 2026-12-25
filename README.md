@@ -60,6 +60,7 @@ the `apt-get` command (or run `./install.sh --install-deps`). Useful options:
 |---|---|
 | `--voice piper` | Smaller, plainer voice (60 MB) instead of Kokoro. |
 | `--whisper small.en` | More accurate recognition, about 3x slower on a CPU. |
+| `--whisper parakeet` | Use NVIDIA Parakeet instead of Whisper, reusing the model the Handy app downloaded (CPU only). |
 | `--gpu` | Install the NVIDIA libraries and let Whisper use the GPU. |
 | `--no-extensions` / `--no-desk` / `--no-service` | Skip the shell extensions / the desktop toolkit / the background service. |
 | `--uninstall [--purge]` | Remove it again; `--purge` also deletes your recordings, history and settings. |
