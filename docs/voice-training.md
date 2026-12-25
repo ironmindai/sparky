@@ -23,7 +23,7 @@ noise, but it is **not speaker verification** and not a security feature.
 
 ## Recording
 
-**Top bar → Sparky → Voice training → Record both words (recommended)**, or `sparky train sparky stop`. Sparky mutes
+**Top bar → Sparky → Voice training → Record both words (recommended)**, or `sparky train sparky stop`. Sparky stops listening to everything else
 itself, leads the session aloud and shows progress in a panel:
 
 1. For each word: six times normally, four times quietly, four times from where you usually sit or stand. Say it

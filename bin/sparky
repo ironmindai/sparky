@@ -22,6 +22,14 @@ def send(s, **msg):
     s.sendall((json.dumps(msg) + '\n').encode())
 
 
+def describe_quiet(e):
+    if not e.get('quiet', e.get('on')):
+        return 'quiet: off (listening)'
+    until = e.get('quiet_until', e.get('until'))
+    reason = e.get('quiet_reason', e.get('reason'))
+    return f"quiet: on ({reason}, " + (f'until {until})' if until else 'until you end it)')
+
+
 def show(e, live=True):
     kind = e['type']
     if kind == 'heard':
@@ -147,8 +155,10 @@ def main():
     a = sub.add_parser('reset', help='start a fresh session')
     a.add_argument('--after-reply', action='store_true',
                    help='wait until the reply in progress has been spoken (for Sparky itself)')
-    sub.add_parser('mute', help='stop listening to the microphone')
-    sub.add_parser('unmute', help='listen again')
+    a = sub.add_parser('quiet', help='times when it does not listen at all: quiet on | off | for 2h  (no argument: show)',
+                       description='Quiet: no listening (not even for the name) and no sound. Set a daily schedule with '
+                                   '`sparky set quiet_hours 22:00-07:00`.')
+    a.add_argument('action', nargs='*', help='on, off, for 2h (or just 2h)')
     sub.add_parser('status', help='show state')
     a = sub.add_parser('set', help='change a setting now and save it, e.g. sparky set working_sound think-keys')
     a.add_argument('key')
@@ -185,6 +195,32 @@ def main():
     status = json.loads(f.readline())
     if args.cmd == 'status':
         print(' '.join(f'{k}={v}' for k, v in status.items() if k != 'type'))
+    elif args.cmd == 'quiet':
+        words = [w.lower() for w in args.action]
+        if words[:1] == ['for']:
+            words = words[1:]
+        if not words or words == ['status']:
+            print(describe_quiet(status))
+            return
+        if words == ['on']:
+            msg = dict(cmd='quiet', on=True)
+        elif words == ['off']:
+            msg = dict(cmd='quiet', on=False)
+        elif len(words) == 1 or len(words) == 2:
+            msg = dict(cmd='quiet', on=True, **{'for': ''.join(words)})
+        else:
+            p.error('use: sparky quiet on | off | for 2h')
+        send(s, **msg)
+        for line in f:
+            e = json.loads(line)
+            if e.get('replay'):
+                continue
+            if e['type'] == 'quiet':
+                print(describe_quiet(e))
+                break
+            if e['type'] == 'note':
+                print(e['text'])
+                break
     elif args.cmd == 'set':
         send(s, cmd='set', key=args.key, value=args.value)
         for line in f:
@@ -222,7 +258,6 @@ def main():
                             seconds=getattr(args, 'seconds', 1.0)),
                'stop': dict(cmd='stop'),
                'reset': dict(cmd='reset', after_reply=getattr(args, 'after_reply', False)),
-               'mute': dict(cmd='mute', on=True), 'unmute': dict(cmd='mute', on=False),
                'face': dict(cmd='face', mode={'show': 'companion', 'full': 'ambient', 'hide': 'hidden', 'auto': 'auto', 'away': 'away'}.get(getattr(args, 'mode', ''), 'auto'))}[args.cmd]
         send(s, **msg)
         print('ok')

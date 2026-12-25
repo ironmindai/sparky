@@ -80,7 +80,6 @@ Say **"Sparky, what time is it?"** The first answer takes a few seconds while Cl
 | "Stop" (any time, even over its voice) | Stops talking or abandons the task, and goes dormant until it hears its name. |
 | *anything* while it talks | It pauses while you speak; if it was just a remark it carries on, a question replaces what it was doing. |
 | "Sparky, new session" / "start over" | Forgets this conversation and starts fresh (it says "Done."). |
-| "Sparky, go to sleep" / "wake up" | Mutes / unmutes the microphone. |
 | "That will be all" / "goodbye" | Ends the conversation. |
 | "Sparky, show yourself / go full screen / hide" | Controls the orb. |
 | "Sparky, what did we talk about yesterday?" | Searches its archive of past conversations. |
@@ -90,8 +89,10 @@ From a terminal:
 ```sh
 sparky ask "summarise the window I have open"   # text in, answer out
 sparky say "dinner is ready"                    # speak any text
-sparky status | tail | stop | reset | mute | unmute
+sparky status | tail | stop | reset
 sparky set voice_speed 1.1                      # change a setting (saved)
+sparky quiet on | off | for 2h                  # stop listening entirely, for a while
+sparky set quiet_hours 22:00-07:00              # ...or every night
 sparky face show | full | hide | auto | away    # the orb
 sparky history list --date yesterday            # past conversations
 sparky train sparky stop                        # guided voice training
@@ -108,6 +109,21 @@ A shell extension draws it directly on the desktop, with no window, and clicks p
 - `sparky set face_color violet` (amber, cyan, violet, green, red, pink, white, or `"#ff8800"`),
   `face_idle_seconds`, and `face_renderer` (`gpu` shader, or `cairo` for machines without usable graphics).
   Details in [docs/configuration.md](docs/configuration.md) and [docs/architecture.md](docs/architecture.md).
+
+## Quiet
+
+For the night, a sleeping baby, a meeting: **Quiet** makes Sparky stop listening altogether. It does not
+listen for its name, transcribes nothing, speaks and chimes nothing, and the orb stays dark. The microphone
+is still open, but what it hears is thrown away at once. It is deliberately not a voice command, since a
+voice command could not undo itself.
+
+- **Top bar → Sparky → Go quiet** (or *Quiet for 1 hour / 2 hours*), and the same item ends it.
+- `sparky quiet on | off | for 90m`, and `sparky quiet` to see where it stands.
+- **A schedule:** `sparky set quiet_hours 22:00-07:00` (several windows: `"22:00-07:00, 13:00-14:30"`), and
+  optionally `sparky set quiet_days mon-fri`. A window belongs to the day it starts on. Ending Quiet by hand
+  inside a window lasts until that window ends; the next one starts as usual.
+- It ends silently. Requests typed in a terminal (`sparky ask`) still work while it is quiet; the answer
+  arrives as text.
 
 ## Teaching it your voice
 

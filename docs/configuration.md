@@ -36,7 +36,8 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `voice_speed` | `1.0` |  | 1.1 = a little quicker; applies from the next sentence |
 | `voice_fast` | `false` | yes | Kokoro only: quantised model, about half the rendering time |
 | `speak` | `true` | yes |  |
-| `listen` | `true` | yes |  |
+| `quiet_hours` | `""` |  | Quiet: times when it does not listen at all, not even for its name, and makes no sound. Write the hours as 22:00-07:00 (several: "22:00-07:00, 13:00-14:30"); empty means no schedule. `quiet_days` limits the schedule to some days ("mon-fri", "sat,sun"); a window belongs to the day it starts on. Quiet can also be switched from the top-bar menu or `sparky quiet on/off/for 2h`. |
+| `quiet_days` | `""` |  |  |
 | `chimes` | `true` |  |  |
 | `wake_sound` | `""` |  | Played when it hears its name: a file from sparky/sounds (wake-crystal, wake-ping, wake-holo, wake-core) or '' for the built-in two-note chime. |
 | `early_wake` | `"auto"` | yes | Acknowledge the name about a second into a sentence instead of at its end: 'auto' (only with GPU transcription), true or false. |

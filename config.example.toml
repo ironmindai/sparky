@@ -93,7 +93,14 @@
 
 # speak = true   # restart to apply
 
-# listen = true   # restart to apply
+# Quiet: times when it does not listen at all, not even for its name, and makes no sound. Write 
+# the hours as 22:00-07:00 (several: "22:00-07:00, 13:00-14:30"); empty means no schedule. 
+# `quiet_days` limits the schedule to some days ("mon-fri", "sat,sun"); a window belongs to the 
+# day it starts on. Quiet can also be switched from the top-bar menu or `sparky quiet on|off|for 
+# 2h`.
+# quiet_hours = ""
+
+# quiet_days = ""
 
 # chimes = true
 

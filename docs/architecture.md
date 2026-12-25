@@ -32,10 +32,10 @@ reads from it or sends it commands over a Unix socket.
 One JSON object per line, both ways, at `$XDG_RUNTIME_DIR/sparky.sock`. A client first receives a `status`
 event and a replay of recent events. `sparky/daemon.py` (`Sparky.client`) is the reference.
 
-Commands: `ask`, `say`, `stop`, `reset`, `mute`, `set`, `hear` (test: act as if this was said), `face`,
-`train` / `train_cancel`, `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
-Events: `status`, `state` (idle, hearing, attentive, thinking, speaking, muted), `heard`, `delta`, `tool`,
-`reply`, `reset`, `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
+Commands: `ask`, `say`, `stop`, `reset`, `set`, `hear` (test: act as if this was said), `face`,
+`train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
+Events: `status`, `state` (idle, hearing, attentive, thinking, speaking, quiet), `heard`, `delta`, `tool`,
+`reply`, `reset`, `quiet` (`on`, `until`, `reason`), `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
 second, only to clients that subscribed).
 
 `sparky hear "text"` injects an utterance as if spoken, which is how the decision rules are tested without a

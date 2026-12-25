@@ -42,7 +42,7 @@ GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
     return GLib.SOURCE_CONTINUE;
 });
 // Keys 1-7 switch state, p pulses, q quits.
-const names = ['idle', 'hearing', 'attentive', 'thinking', 'speaking', 'muted', 'offline'];
+const names = ['idle', 'hearing', 'attentive', 'thinking', 'speaking', 'quiet', 'offline'];
 const keys = new Gtk.EventControllerKey();
 keys.connect('key-pressed', (c, keyval) => {
     const name = Gdk.keyval_name(keyval);

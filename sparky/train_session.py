@@ -96,7 +96,7 @@ class Daemon:
         time.sleep(0.25)
 
     def mute(self, on):
-        self.send(cmd='mute', on=on)
+        self.send(cmd='deaf', on=on)
         time.sleep(1.0)
 
 
@@ -294,7 +294,7 @@ def main(argv):
         print(train(words))
         ui(phase='done')
         return
-    d.mute(True)
+    d.mute(True)  # ignore everything else while recording
     try:
         ui(phase='start', words=words)
         d.say(f'Training session. {len(words)} word{"s" if len(words) > 1 else ""}. I am deaf to commands until we finish.')

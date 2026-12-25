@@ -25,7 +25,7 @@ const LOOK = {
     attentive: ['microphone-sensitivity-high-symbolic', 'listening'],
     thinking: ['content-loading-symbolic', 'thinking…'],
     speaking: ['audio-speakers-symbolic', 'speaking'],
-    muted: ['microphone-disabled-symbolic', 'muted'],
+    quiet: ['weather-clear-night-symbolic', 'Quiet'],
 };
 const WORDS = ['sparky', 'stop'];
 const TRAIN_STYLE = 'background-color: rgba(24,24,28,0.96); border-radius: 16px; padding: 18px 22px; ' +
@@ -95,9 +95,14 @@ class Indicator {
         this.setMined({});
         menu.addAction('Stop', () => this._send({cmd: 'stop'}));
         menu.addAction('New session', () => this._send({cmd: 'reset'}));
-        this._muteItem = menu.addAction('Mute microphone', () =>
-            this._send({cmd: 'mute', on: !this._muted}));
-        this._muted = false;
+        // Quiet: no listening at all, no sound, no orb. Ended by this same item, never by voice.
+        this._quietItem = menu.addAction('Go quiet', () => this._send({cmd: 'quiet', on: !this._quiet}));
+        this._quietFor = new PopupMenu.PopupSubMenuMenuItem('Quiet for…');
+        this._quietFor.menu.addAction('1 hour', () => this._send({cmd: 'quiet', on: true, for: '1h'}));
+        this._quietFor.menu.addAction('2 hours', () => this._send({cmd: 'quiet', on: true, for: '2h'}));
+        this._quietFor.menu.addAction('8 hours', () => this._send({cmd: 'quiet', on: true, for: '8h'}));
+        menu.addMenuItem(this._quietFor);
+        this._quiet = false;
 
         menu.connect('open-state-changed', (_menu, open) => {
             if (open) {
@@ -113,8 +118,16 @@ class Indicator {
         const [icon, text] = LOOK[state] ?? LOOK.idle;
         this._icon.icon_name = icon;
         this._label.text = detail ? detail.slice(0, 48) : text;
-        this._muted = state === 'muted';
-        this._muteItem.label.text = this._muted ? 'Unmute microphone' : 'Mute microphone';
+        if (state === 'quiet' && !this._quiet)
+            this.setQuiet(true, null);
+        else if (state !== 'quiet' && this._quiet && state !== 'offline' && state !== 'starting')
+            this.setQuiet(false, null);
+    }
+
+    setQuiet(on, until) {
+        this._quiet = on;
+        this._quietItem.label.text = on ? (until ? `End quiet (until ${until})` : 'End quiet') : 'Go quiet';
+        this._quietFor.visible = !on;
     }
 
     setTrained(list) {
@@ -537,6 +550,10 @@ class FaceController {
 
     _evaluate() {
         let mode;
+        if (this._state === 'quiet') {      // dark and still: a screen lighting up is the last thing wanted
+            this._overlay.setMode('hidden');
+            return;
+        }
         switch (this._pref) {
         case 'hidden': mode = 'hidden'; break;
         case 'companion': mode = 'companion'; break;
@@ -676,6 +693,7 @@ export default class SparkyExtension extends Extension {
     _onEvent(e) {
         switch (e.type) {
         case 'status':
+            this._indicator.setQuiet(!!e.quiet, e.quiet_until ?? null);
             this._indicator.setTrained(e.trained ?? []);
             this._indicator.setMined(e.mined ?? {});
             this._face?.setRenderer(e.face_renderer);
@@ -702,6 +720,9 @@ export default class SparkyExtension extends Extension {
             break;
         case 'state':
             this._setState(e.state);
+            break;
+        case 'quiet':
+            this._indicator.setQuiet(!!e.on, e.until ?? null);
             break;
         case 'train':
             this._onTrain(e);
@@ -744,7 +765,7 @@ export default class SparkyExtension extends Extension {
         this._face?.setState(state);
         this._faceCtl?.setState(state);
         this._indicator.setState(state);
-        if (state === 'idle' || state === 'attentive' || state === 'muted' || state === 'offline')
+        if (state === 'idle' || state === 'attentive' || state === 'quiet' || state === 'offline')
             this._hideLater(state === 'attentive' ? 12 : 7);
     }
 
@@ -840,6 +861,8 @@ export default class SparkyExtension extends Extension {
 
     // -- transcript bubble ---------------------------------------------------
     _show(heard, reply) {
+        if (this._state === 'quiet')
+            return;
         if (this._face?.mode === 'ambient') {
             if (reply)
                 this._face.caption(reply);

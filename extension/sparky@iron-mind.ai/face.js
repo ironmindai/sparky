@@ -25,7 +25,7 @@ const LOOK = {
     attentive: {spin: 0.20, swell: 0.00, glow: 0.13, pull: 1.03, twist: 0.0, dim: 1.00},
     thinking:  {spin: 1.05, swell: 0.06, glow: 0.16, pull: 0.92, twist: 1.5, dim: 1.00},
     speaking:  {spin: 0.30, swell: 0.46, glow: 0.12, pull: 1.00, twist: 0.0, dim: 1.00},
-    muted:     {spin: 0.07, swell: 0.00, glow: 0.05, pull: 1.00, twist: 0.0, dim: 0.40},
+    quiet:     {spin: 0.05, swell: 0.00, glow: 0.03, pull: 1.00, twist: 0.0, dim: 0.22},
     offline:   {spin: 0.05, swell: 0.00, glow: 0.03, pull: 1.00, twist: 0.0, dim: 0.22},
 };
 const KEYS = Object.keys(LOOK.idle);

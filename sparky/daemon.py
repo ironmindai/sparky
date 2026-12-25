@@ -13,9 +13,11 @@ import sys
 import threading
 import time
 import tomllib
+from datetime import datetime
 
 from .brain import Brain
 from .ears import HALLUCINATIONS, plain
+from .quiet import clock, parse_days, parse_duration, parse_hours, window_end
 from .voice import Ambient, SentenceStream, get_sound, speakable
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -118,7 +120,12 @@ DEFAULTS = {
     'voice_speed': 1.0,          # 1.1 = a little quicker; applies from the next sentence
     'voice_fast': False,         # Kokoro only: quantised model, about half the rendering time
     'speak': True,
-    'listen': True,
+    # Quiet: times when it does not listen at all, not even for its name, and makes no sound.
+    # Write the hours as 22:00-07:00 (several: "22:00-07:00, 13:00-14:30"); empty means no schedule.
+    # `quiet_days` limits the schedule to some days ("mon-fri", "sat,sun"); a window belongs to the
+    # day it starts on. Quiet can also be switched from the top-bar menu or `sparky quiet on|off|for 2h`.
+    'quiet_hours': '',
+    'quiet_days': '',
     'chimes': True,
     # Played when it hears its name: a file from sparky/sounds (wake-crystal,
     # wake-ping, wake-holo, wake-core) or '' for the built-in two-note chime.
@@ -159,7 +166,6 @@ RESET_RE = re.compile(
     r"(?:forget|wipe|clear|erase) (?:this |the |our |your |all |that )?"
     r"(?:conversation|chat|session|memory|context|everything|yourself))\b"
     r"(?! (?:in|with|on|for|of|window|tab|to)\b)")
-SLEEP = {'go to sleep', 'stop listening', 'mute', 'mute yourself', 'sleep'}
 # Ends the conversation: no follow-up window, straight back to waiting for the name.
 DISMISS = re.compile(r"\b(that('| wi)ll be all|that s all|that is all|that's all|that will do|"
                      r"we re done|we are done|goodbye|bye( for now)?|dismissed|go dormant)\b")
@@ -169,10 +175,9 @@ RESUME = {'go on', 'continue', 'carry on', 'keep going', 'go ahead', 'resume', '
           'gone', 'go on then', 'go on please', 'okay go on', 'ok go on', 'yes go on',
           'yeah go on', 'continue please', 'carry on please'}
 FILLER = {'it s', "it's", 'hey', 'hi', 'yo', 'um', 'uh', 'so', 'ok', 'okay', 'oh', 'and', 'yes', 'a', 'hay', 'hey a'}
-WAKE_UP = {'wake up', 'start listening', 'unmute', 'you can listen', 'come back'}
 
 
-RESTART_KEYS = {'model', 'effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast', 'listen',
+RESTART_KEYS = {'model', 'effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast',
                 'speak', 'early_wake'}
 
 
@@ -209,7 +214,13 @@ class Sparky:
         self.clients = set()
         self.history = []
         self.state = 'starting'
-        self.muted = not cfg['listen']
+        self.deaf = False           # a training session is recording: ignore everything for now
+        self.quiet = False          # the user's "do not listen at all" (see sparky/quiet.py)
+        self.quiet_reason = ''      # 'schedule' or 'manual'
+        self.quiet_until = None     # when it ends, as 'HH:MM', or None if it lasts until someone ends it
+        self.manual_until = None    # manual quiet: None, a time (epoch seconds) or inf
+        self.skip_until = 0.0       # the schedule is overridden until then (quiet ended by hand)
+        self._load_quiet()
         self.hearing = False
         self.attentive_until = 0.0
         self.expects_answer = False
@@ -271,8 +282,8 @@ class Sparky:
 
     async def set_state(self, state=None):
         if state is None:
-            if self.muted:
-                state = 'muted'
+            if self.quiet:
+                state = 'quiet'
             elif self.brain.busy:
                 state = 'thinking'
             elif self.talking():
@@ -318,11 +329,12 @@ class Sparky:
                 self.level_clients.discard(w)
 
     def status(self):
-        return {'type': 'status', 'state': self.state, 'muted': self.muted,
+        return {'type': 'status', 'state': self.state, 'quiet': self.quiet, 'quiet_until': self.quiet_until,
+                'quiet_reason': self.quiet_reason, 'quiet_hours': self.cfg['quiet_hours'],
                 'session': self.brain.session, 'ears': getattr(self.ears, 'backend', None),
                 'mic': (getattr(self.ears, 'source', None) or 'default (no echo cancelling)') if self.ears else None,
                 'voice': self.cfg['voice'] if self.voice else None,
-                'talking': bool(self.voice and self.voice.pending),   # true even while muted
+                'talking': bool(self.voice and self.voice.pending),   # true even while it is held back
                 'mined': mined_count(),
                 'face': self.cfg['face'], 'face_idle': self.cfg['face_idle_seconds'],
                 'face_renderer': self.cfg['face_renderer'], 'face_color': self.cfg['face_color'],
@@ -433,9 +445,7 @@ class Sparky:
         if interrupting and not addressed and not self.stop_kind(key) and self.is_echo(key):
             print('   -> our own voice coming back; carrying on', flush=True)
             return False
-        if self.muted:
-            if addressed and key in WAKE_UP:
-                await self.set_muted(False)
+        if self.quiet or self.deaf:
             return addressed
         speaking = bool(self.voice and self.voice.pending)
         attentive = self.onset_in_window or time.monotonic() < self.attentive_until
@@ -507,10 +517,6 @@ class Sparky:
             await self.emit({'type': 'heard', 'text': text})
             await self.reset()
             return True
-        if key in SLEEP:
-            await self.emit({'type': 'heard', 'text': text})
-            await self.set_muted(True)
-            return True
         if not key:  # just the name: open the floor
             if speaking:
                 self.voice.stop()
@@ -537,7 +543,7 @@ class Sparky:
             print(f'   -> {mark}: {time.monotonic() - self.t_heard:.2f}s after you stopped {note}'.rstrip(), flush=True)
 
     def chime(self, name):
-        if self.voice and self.cfg['chimes']:
+        if self.voice and self.cfg['chimes'] and not self.quiet:
             custom = get_sound(self.cfg.get(f'{name}_sound') or '')
             if custom:
                 self.voice.play(custom)
@@ -546,7 +552,7 @@ class Sparky:
 
     def can_skip_transcribing(self):
         """True while Sparky is idle and nothing is expected of it: room talk without the name can be ignored unheard."""
-        if not self.cfg['skip_room_talk'] or self.muted:
+        if not self.cfg['skip_room_talk'] or self.quiet:
             return False
         busy = self.brain.busy or (self.voice and self.voice.pending) or self.on_hold or self.soft_hold \
             or self.halting or self.floor_open or self.expects_answer or self.onset_in_window \
@@ -578,7 +584,7 @@ class Sparky:
 
     def keyword(self, word, score=0.0, clip=b''):
         """A word taught from the user's recordings just ended on the microphone."""
-        if self.muted or self.trainer and self.trainer.returncode is None:
+        if self.quiet or self.deaf or self.trainer and self.trainer.returncode is None:
             return
         now = time.monotonic()
         # Sparky's own voice can leak through the echo canceller, and rooms make odd noises, so
@@ -624,7 +630,7 @@ class Sparky:
 
     async def on_partial(self, text):
         """An early look at speech still in progress: acknowledge the name now."""
-        if self.muted or self.woke_early or self.talking():
+        if self.quiet or self.deaf or self.woke_early or self.talking():
             return
         if text and self.parse(text)[0]:
             self.woke_early = True
@@ -642,7 +648,7 @@ class Sparky:
             pcm = get_sound(self.cfg['working_sound'])
             if epoch == self.ambient_epoch and pcm and self.cfg['chimes'] and self.voice \
                     and self.brain.busy and not self.halting and not self.hearing \
-                    and not self.talking() and not self.muted:
+                    and not self.talking() and not self.quiet:
                 self.ambient.start(pcm, self.cfg['working_sound_period'],
                                    self.cfg['working_sound_volume'],
                                    self.cfg['working_sound_settle_after'],
@@ -653,7 +659,7 @@ class Sparky:
         """The sound of going dormant: from here on it needs its name."""
         self.floor_open = False
         sound = get_sound(self.cfg['dormant_sound'])
-        if self.voice and self.cfg['chimes'] and sound:
+        if self.voice and self.cfg['chimes'] and sound and not self.quiet:
             self.voice.play(sound)
 
     # -- actions ------------------------------------------------------------
@@ -735,8 +741,8 @@ class Sparky:
         self._kill_group(proc, signal.SIGKILL)      # nothing of it may outlive it
         if code == 0:
             self.reload_models()        # the new detectors take effect now
-        if code != 0:       # cancelled or crashed before it could unmute us
-            await self.set_muted(False)
+        self.deaf = False       # a session that died must not leave it deaf
+        if code != 0:
             await self.emit({'type': 'train', 'phase': 'done', 'cancelled': True})
 
     @staticmethod
@@ -752,15 +758,94 @@ class Sparky:
             self._kill_group(proc, signal.SIGTERM)
             self.loop.call_later(2.0, lambda: self._kill_group(proc, signal.SIGKILL) if proc.returncode is None else None)
 
-    async def set_muted(self, on):
-        self.muted = on
+    # -- quiet ----------------------------------------------------------------
+    def _quiet_file(self):
+        return os.path.join(DATA, 'quiet.json')
+
+    def _load_quiet(self):
+        """Pick up a manual quiet (or an override of the schedule) that a restart interrupted."""
+        try:
+            with open(self._quiet_file()) as f:
+                saved = json.load(f)
+            self.manual_until = float(saved['manual_until']) if saved.get('manual_until') is not None else None
+            self.skip_until = float(saved.get('skip_until') or 0.0)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def _save_quiet(self):
+        try:
+            os.makedirs(DATA, exist_ok=True)
+            with open(self._quiet_file(), 'w') as f:
+                json.dump({'manual_until': self.manual_until, 'skip_until': self.skip_until}, f)
+        except OSError:
+            pass
+
+    def _schedule_end(self):
+        """The end of the scheduled quiet window we are in, as a datetime, or None."""
+        try:
+            spans = parse_hours(self.cfg['quiet_hours'])
+            return window_end(datetime.now(), spans, parse_days(self.cfg['quiet_days'])) if spans else None
+        except ValueError as e:
+            if getattr(self, '_quiet_warned', None) != str(e):
+                self._quiet_warned = str(e)
+                print(f'quiet_hours ignored: {e}', flush=True)
+            return None
+
+    def quiet_now(self):
+        """(is it quiet, why, until when as HH:MM or None)."""
+        now = time.time()
+        end = self._schedule_end()
+        scheduled = end is not None and now >= self.skip_until
+        manual = self.manual_until is not None and now < self.manual_until
+        if self.manual_until is not None and not manual:
+            self.manual_until = None        # it has run out
+            self._save_quiet()
+        if manual and (self.manual_until == float('inf') or not scheduled):
+            return True, 'manual', None if self.manual_until == float('inf') else clock(self.manual_until)
+        if manual or scheduled:
+            until = max(t for t in ((self.manual_until if manual else None), end.timestamp() if scheduled else None) if t)
+            return True, 'schedule' if scheduled else 'manual', clock(until)
+        return False, '', None
+
+    async def apply_quiet(self, announce=False):
+        """Bring Sparky in line with the schedule and any manual setting. Runs every few seconds."""
+        on, reason, until = self.quiet_now()
+        if self.ears:
+            self.ears.paused = on       # the microphone is read and thrown away
+        changed = (on, reason, until) != (self.quiet, self.quiet_reason, self.quiet_until)
+        self.quiet, self.quiet_reason, self.quiet_until = on, reason, until
+        if changed or announce:
+            if on and changed:
+                self.floor_open = self.hearing = self.on_hold = self.soft_hold = False
+                self.working_sound(False)
+                if self.voice:
+                    self.voice.stop()
+            print(f'quiet: {"on" if on else "off"}' + (f' ({reason}, until {until})' if on and until else f' ({reason})' if on else ''),
+                  flush=True)
+            await self.emit({'type': 'quiet', 'on': on, 'until': until, 'reason': reason})
+            await self.set_state()
+
+    async def set_quiet(self, on, seconds=None):
+        """The user's switch (menu or command line). Ending quiet during a scheduled window lasts until that window ends."""
+        now = time.time()
         if on:
-            self.power_down()
+            self.manual_until = now + seconds if seconds else float('inf')
+            self.skip_until = 0.0
         else:
-            self.chime('wake')
-        await self.set_state()
+            self.manual_until = None
+            end = self._schedule_end()
+            self.skip_until = end.timestamp() if end else 0.0
+        self._save_quiet()
+        await self.apply_quiet(announce=True)
+
+    async def watch_quiet(self):
+        while True:
+            await self.apply_quiet()
+            await asyncio.sleep(10)
 
     def say(self, sentences):
+        if self.quiet:
+            return
         if self.voice and self.cfg['speak']:
             self.voice.say(sentences)
 
@@ -852,7 +937,7 @@ class Sparky:
             if self.ambient.running:    # he is speaking: go quiet at once
                 self.ambient.stop()
                 self.ambient_held = True
-        if on and self.voice and self.voice.speaking and not self.muted:
+        if on and self.voice and self.voice.speaking and not (self.quiet or self.deaf):
             self.voice.pause()      # someone is talking over us: hold and listen
         await self.set_state()
 
@@ -872,25 +957,25 @@ class Sparky:
                                        lambda: self.from_thread(self.set_state()),
                                        speed=lambda: self.cfg['voice_speed'],
                                        on_level=lambda v: self.send_level('out', v))
-                if self.cfg['listen'] is not None:
-                    from .ears import Ears
-                    heads = {}
-                    if self.cfg['wake_model'] and os.path.isdir(WAKE_MODELS):
-                        from .wake import Head
-                        heads = self.load_heads()
-                    self.ears = Ears(
-                        lambda *a: self.from_thread(self.on_utterance(*a)),
-                        lambda on: self.from_thread(self.on_hearing(on)),
-                        self.cfg['whisper_model'], self.cfg['whisper_device'],
-                        is_speaking=self.talking,
-                        on_partial=lambda text: self.from_thread(self.on_partial(text)),
-                        early=self.cfg['early_wake'],
-                        min_rms=self.cfg['min_loudness'], speak_rms=self.cfg['min_loudness_speaking'],
-                        on_level=lambda v: self.send_level('in', v),
-                        skip_check=self.can_skip_transcribing,
-                        wake_heads=heads, on_wake=lambda word, score, clip: self.loop.call_soon_threadsafe(self.keyword, word, score, clip))
-                    self.ears.start()
-                    self.ears.ready.wait(300)
+                from .ears import Ears
+                heads = {}
+                if self.cfg['wake_model'] and os.path.isdir(WAKE_MODELS):
+                    from .wake import Head
+                    heads = self.load_heads()
+                self.ears = Ears(
+                    lambda *a: self.from_thread(self.on_utterance(*a)),
+                    lambda on: self.from_thread(self.on_hearing(on)),
+                    self.cfg['whisper_model'], self.cfg['whisper_device'],
+                    is_speaking=self.talking,
+                    on_partial=lambda text: self.from_thread(self.on_partial(text)),
+                    early=self.cfg['early_wake'],
+                    min_rms=self.cfg['min_loudness'], speak_rms=self.cfg['min_loudness_speaking'],
+                    on_level=lambda v: self.send_level('in', v),
+                    skip_check=self.can_skip_transcribing,
+                    wake_heads=heads, on_wake=lambda word, score, clip: self.loop.call_soon_threadsafe(self.keyword, word, score, clip))
+                self.ears.paused = self.quiet
+                self.ears.start()
+                self.ears.ready.wait(300)
                 self.from_thread(self.emit({'type': 'note', 'text': f'speech ready: {getattr(self.ears, "backend", None)}'}))
                 self.from_thread(self.set_state())
             except Exception as e:  # noqa: BLE001
@@ -945,8 +1030,18 @@ class Sparky:
                         self.reset_after_reply = True
                     else:
                         await self.reset()
-                elif cmd == 'mute':
-                    await self.set_muted(bool(msg.get('on', True)))
+                elif cmd == 'quiet':
+                    try:
+                        secs = parse_duration(msg['for']) if msg.get('for') else None
+                        await self.set_quiet(bool(msg.get('on', True)), secs)
+                        reply = None
+                    except ValueError as e:
+                        reply = f'cannot set quiet: {e}'
+                    if reply:
+                        writer.write((json.dumps({'type': 'note', 'text': reply}) + '\n').encode())
+                elif cmd == 'deaf':        # used by the training session while it records
+                    self.deaf = bool(msg.get('on', True))
+                    await self.set_state()
                 elif cmd == 'set' and msg.get('key') in self.cfg:
                     key, old = msg['key'], self.cfg[msg['key']]
                     value = msg.get('value')
@@ -957,9 +1052,15 @@ class Sparky:
                             value = float(value)
                         elif isinstance(old, list):
                             raise ValueError('edit lists in the config file')
+                        if key == 'quiet_hours':
+                            parse_hours(value)
+                        elif key == 'quiet_days':
+                            parse_days(value)
                         self.cfg[key] = value
                         save_setting(key, value)
                         reply = f'{key} = {value!r}' + (' (takes effect at the next restart)' if key in RESTART_KEYS else '')
+                        if key in ('quiet_hours', 'quiet_days'):
+                            await self.apply_quiet(announce=True)
                         if key.startswith('face'):
                             await self.emit({'type': 'face', 'mode': self.cfg['face'], 'idle': self.cfg['face_idle_seconds'],
                                              'color': self.cfg['face_color']})
@@ -994,6 +1095,7 @@ async def main():
     sparky.start_speech()
     sparky.archive()
     await sparky.set_state()
+    asyncio.ensure_future(sparky.watch_quiet())
     try:
         async with server:
             await server.serve_forever()
