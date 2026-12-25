@@ -193,6 +193,7 @@ fi
 if [ "$PARAKEET" = 1 ]; then      # nothing to download: the model file is Handy's, or your own
     if [ "$WHISPER" = parakeet ]; then
         compgen -G "$DATA_HOME/com.pais.handy/models/parakeet*.gguf" >/dev/null ||
+        compgen -G "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--*parakeet*/snapshots/*/*.gguf" >/dev/null ||
             warn "no Parakeet model from Handy found; download one in Handy, or Sparky falls back to Whisper base.en"
     else
         [ -f "${WHISPER/#\~/$HOME}" ] || warn "$WHISPER not found; Sparky falls back to Whisper base.en"

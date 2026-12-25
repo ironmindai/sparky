@@ -115,10 +115,10 @@ DEFAULTS = {
     # Same, for speaking over Sparky while it talks. Its own voice leaks back through the
     # echo canceller at up to about 235 at the start of a sentence, so keep this above that.
     'min_loudness_speaking': 150,
-    # 'parakeet' (or a path to a .gguf model) reuses the Handy app's Parakeet model instead, on the CPU.
+    # 'parakeet' (or a path to a .gguf model) reuses the Handy app's Parakeet model instead (found in Handy's folder or the Hugging Face cache).
     'whisper_model': 'base.en',  # base.en: ~0.5 s per utterance on a CPU; small.en is more accurate (~1.5 s)
     # CPU by default: it works everywhere and leaves a GPU free for other things.
-    # 'cuda' or 'auto' uses an NVIDIA GPU (needs the nvidia-cublas/cudnn wheels, see the README).
+    # 'cuda' or 'auto' uses an NVIDIA GPU (Whisper needs the nvidia-cublas/cudnn wheels, see the README; Parakeet uses the GPU through Vulkan).
     'whisper_device': 'cpu',     # cpu | auto | cuda
     # A Piper voice file from the voices folder (fastest), or 'kokoro:NAME' for a
     # Kokoro voice (more natural, slower): kokoro:am_puck, kokoro:bm_george ...

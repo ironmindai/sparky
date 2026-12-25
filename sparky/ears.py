@@ -42,6 +42,19 @@ def loudness(frames, seconds=1.0, percentile=85):
     return sorted(levels)[len(levels) * percentile // 100] if levels else 0.0
 
 
+def find_handy_parakeet():
+    """The Parakeet .gguf the Handy app downloaded: its own models folder, else the Hugging Face cache."""
+    data = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
+    hf = os.environ.get('HF_HUB_CACHE') or os.path.join(
+        os.environ.get('HF_HOME') or os.path.expanduser('~/.cache/huggingface'), 'hub')
+    for pattern in (os.path.join(glob.escape(data), 'com.pais.handy/models/parakeet*.gguf'),
+                    os.path.join(glob.escape(hf), 'models--*parakeet*/snapshots/*/*.gguf')):
+        found = sorted(glob.glob(pattern))
+        if found:
+            return found[-1]
+    return None
+
+
 class Segmenter:
     """Cuts a stream of 30 ms frames into utterances.
 
@@ -167,20 +180,33 @@ class Ears(threading.Thread):
         import numpy as np
         import transcribe_cpp
         if self.model_name == 'parakeet':
-            data = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
-            found = sorted(glob.glob(os.path.join(glob.escape(data), 'com.pais.handy/models/parakeet*.gguf')))
-            if not found:
-                raise FileNotFoundError(f'no parakeet*.gguf in {data}/com.pais.handy/models')
-            path = found[-1]
+            path = find_handy_parakeet()
+            if not path:
+                raise FileNotFoundError('no Parakeet .gguf from Handy found (Handy folder or Hugging Face cache)')
         else:
             path = os.path.expanduser(self.model_name)
         # The library logs many debug lines per utterance; keep only its errors (level 3).
         transcribe_cpp.set_log_callback(
             lambda level, msg: print(f'transcribe.cpp: {msg.rstrip()}', flush=True) if level == 3 else None)
-        session = transcribe_cpp.Model(path, backend='cpu').session(n_threads=min(4, os.cpu_count() or 4))
+        threads = min(4, os.cpu_count() or 4)
+        session, where = None, 'cpu'
+        if self.device != 'cpu':     # Vulkan on the discrete GPU (like Handy), else any GPU, else the CPU
+            try:
+                devs = [d for d in transcribe_cpp.backends() if d.kind == 'vulkan']
+                devs.sort(key=lambda d: d.device_type != 'gpu')
+                if devs:
+                    session = transcribe_cpp.Model(path, backend='vulkan', device=devs[0]).session(n_threads=threads)
+                    session.run(np.zeros(RATE, dtype=np.float32))  # warm-up doubles as a check
+                    where = devs[0].description
+            except Exception as e:  # noqa: BLE001 - no usable GPU: the CPU still works
+                print(f'parakeet on GPU unavailable, using cpu: {str(e)[:200]}', flush=True)
+                session = None
+        if session is None:
+            session = transcribe_cpp.Model(path, backend='cpu').session(n_threads=threads)
+            where = 'cpu'
         session.run(np.zeros(RATE, dtype=np.float32))  # warm-up
         self.parakeet = True
-        self.backend = f'{os.path.splitext(os.path.basename(path))[0]} on cpu'
+        self.backend = f'{os.path.splitext(os.path.basename(path))[0]} on {where}'
         return session
 
     def _load(self):

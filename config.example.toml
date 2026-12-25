@@ -79,12 +79,14 @@
 # canceller at up to about 235 at the start of a sentence, so keep this above that.
 # min_loudness_speaking = 150   # restart to apply
 
-# 'parakeet' (or a path to a .gguf model) reuses the Handy app's Parakeet model instead, on the 
-# CPU. base.en: ~0.5 s per utterance on a CPU; small.en is more accurate (~1.5 s)
+# 'parakeet' (or a path to a .gguf model) reuses the Handy app's Parakeet model instead (found in 
+# Handy's folder or the Hugging Face cache). base.en: ~0.5 s per utterance on a CPU; small.en is 
+# more accurate (~1.5 s)
 # whisper_model = "base.en"   # restart to apply
 
 # CPU by default: it works everywhere and leaves a GPU free for other things. 'cuda' or 'auto' 
-# uses an NVIDIA GPU (needs the nvidia-cublas/cudnn wheels, see the README). cpu | auto | cuda
+# uses an NVIDIA GPU (Whisper needs the nvidia-cublas/cudnn wheels, see the README; Parakeet uses 
+# the GPU through Vulkan). cpu | auto | cuda
 # whisper_device = "cpu"   # restart to apply
 
 # A Piper voice file from the voices folder (fastest), or 'kokoro:NAME' for a Kokoro voice (more 
