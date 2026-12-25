@@ -11,13 +11,14 @@ reads from it or sends it commands over a Unix socket.
  speakers ◄── Kokoro / Piper (text → speech) ◄── daemon ◄──► Claude Code (headless, desk skill)
                                          │  ▲
                               level + state events   commands
-                                         ▼  │
+                                         ▼  │       └─◄──► background workers (more headless Claude Code)
                          shell extension: top-bar menu · the orb · training panel
 ```
 
 | Part | File(s) | What it is |
 |---|---|---|
 | Brain | `sparky/brain.py` | The installed `claude` CLI, run headless and long-lived (`-p --input-format stream-json --output-format stream-json`), on whatever it is logged in with. `sparky/persona.md` (plus your `persona.local.md`) is appended to its system prompt. It finds the `desk` skill by itself. |
+| Jobs | `sparky/jobs.py`, `sparky/worker.md` | Background workers: one headless `claude` process per long task, started and tracked by the daemon. See [Background jobs](#background-jobs). |
 | Ears | `sparky/ears.py` | `pw-record` from the echo-cancelled source → a loudness-gated voice detector → faster-whisper. Everything is transcribed locally; only utterances that address Sparky go on. |
 | Detectors | `sparky/wake.py`, `wake_train.py`, `train_session.py` | Small keyword spotters trained from your own recordings (wake word, "stop"); see [voice-training.md](voice-training.md). |
 | Voice | `sparky/voice.py` | Local text-to-speech, sentence by sentence as the answer streams; the next sentence is rendered while the current one plays. Meters its own loudness for the orb. |
@@ -33,9 +34,9 @@ One JSON object per line, both ways, at `$XDG_RUNTIME_DIR/sparky.sock`. A client
 event and a replay of recent events. `sparky/daemon.py` (`Sparky.client`) is the reference.
 
 Commands: `ask`, `say`, `stop`, `reset`, `set`, `hear` (test: act as if this was said), `face`,
-`train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
+`train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), the job commands behind `sparky job`, `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
 Events: `status`, `state` (idle, hearing, attentive, thinking, speaking, quiet), `heard`, `delta`, `tool`,
-`reply`, `reset`, `quiet` (`on`, `until`, `reason`), `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
+`reply`, `reset`, `quiet` (`on`, `until`, `reason`), `jobs` (the job list, on every change), `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
 second, only to clients that subscribed).
 
 `sparky hear "text"` injects an utterance as if spoken, which is how the decision rules are tested without a
@@ -55,6 +56,30 @@ Sparky is speaking; while it is working silently, the hit ends the job only once
 utterance contains the word "stop". Each hit is checked against the transcript: right hits and wrong hits are kept as clips
 (`wake-data/<word>/positive|false/live_*.npy`, newest 80) and **Retrain from my room** learns from them. While
 idle, speech that scored under 0.3 on the name detector is not transcribed at all (`skip_room_talk`).
+
+## Background jobs
+
+The user talks only to the brain, so it must not be tied up: a three-minute install run inside its turn leaves
+Sparky unavailable and dies with the next interruption. The brain therefore orchestrates. It does quick things
+itself and hands long ones to **workers** with `sparky job start`, then ends its turn (`sparky/persona.md` sets
+the line, about ten seconds).
+
+- **Separate processes, not Claude Code subagents.** Sparky interrupts the brain's turn whenever you cut in,
+  and Claude Code kills its background subagents when a turn is interrupted, even ones started in earlier turns
+  (measured with Claude Code 2.1.358). A separate `claude -p` process owned by the daemon survives.
+- **What a worker is.** The shell, files, `desk` and browser tools, but no voice and no way to reach you. Its
+  instructions are `sparky/worker.md` plus your `persona.local.md`, and it knows only the task text. It runs with
+  permission prompts disabled, so those instructions are what stops it from doing damage. Several run at once
+  (`jobs_max`), each with a time limit (`job_timeout_minutes`), in their own working directory so that their
+  sessions stay out of `sparky history`.
+- **Questions.** A worker that needs a decision ends with one line, `QUESTION: ...`, and exits. The job waits;
+  the brain asks you, and `sparky job answer` resumes the same Claude session with your answer.
+- **Reports wait for a gap.** A finished, failed or waiting job is handed to the brain as a `[job report]`
+  message only when nobody is speaking, the brain is idle, nothing is left to say, no follow-up window is open
+  and Sparky is not quiet. The brain then says it in its own words.
+- **What halts them.** "Stop" silences Sparky and ends the current turn; jobs carry on. Quiet leaves them
+  running and holds their reports until it ends. A new session (or stopping the daemon) kills every job and
+  drops the queued reports: reset means everything stops.
 
 ## The orb
 

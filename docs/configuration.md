@@ -48,3 +48,5 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `working_sound_settle_after` | `8.0` |  | On a long job, after this many seconds the sound drops to this share of its level and stays there (0 = never settle). |
 | `working_sound_settled_volume` | `0.4` |  |  |
 | `dormant_sound` | `"console"` |  | Played when it stops listening: a file name from sparky/sounds (console, device, standby, reactor), a synthesised one (glide, spin, drop), or ''. |
+| `jobs_max` | `4` |  | Background jobs (`sparky job`): how many workers may run at once. |
+| `job_timeout_minutes` | `60` |  | A background job still running after this many minutes is killed and reported as failed. |

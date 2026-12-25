@@ -46,6 +46,38 @@ def show(e, live=True):
         print(f"\n   {kind}: {e['text']}")
     elif kind == 'reset':
         print('\n   --- new session ---')
+    elif kind == 'job_report':
+        print(f"\n {e['text']}")
+
+
+def for_the_user_only(args):
+    """Commands a background worker may not run: they speak, listen, change settings or command jobs."""
+    if args.cmd == 'job':
+        return args.what in ('start', 'answer', 'cancel')
+    return args.cmd in ('say', 'ask', 'hear', 'reset', 'quiet', 'set', 'train')
+
+
+def words_or_stdin(words):
+    """A lone "-" means the text is on stdin: a heredoc needs no shell quoting."""
+    return sys.stdin.read().strip() if words == ['-'] else ' '.join(words)
+
+
+def job(s, f, args):
+    """The daemon words the answer; print it, and exit 1 if it refused."""
+    msg = dict(cmd='job', action=args.what)
+    if args.what == 'start':
+        msg.update(task=words_or_stdin(args.task), title=args.title)
+    elif args.what != 'list':
+        msg['id'] = args.id
+        if args.what == 'answer':
+            msg['text'] = words_or_stdin(args.text)
+    send(s, **msg)
+    for line in f:
+        e = json.loads(line)
+        if e['type'] == 'note' and 'ok' in e and not e.get('replay'):
+            print(e['text'])
+            return 0 if e['ok'] else 1
+    sys.exit('sparky: the daemon closed the connection')
 
 
 def train(words):
@@ -182,7 +214,23 @@ def main():
     b = hs.add_parser('show', help='print a whole session')
     b.add_argument('id', help='session id, or its first characters')
     b.add_argument('--no-actions', action='store_true', help='leave out what was run')
+    a = sub.add_parser('job', help='long tasks run in the background by separate workers')
+    js = a.add_subparsers(dest='what', required=True)
+    b = js.add_parser('start', help='hand a task to a new worker')
+    b.add_argument('--title', help='a short name (default: the first words of the task)')
+    b.add_argument('task', nargs='+', help='what to do, or - to read it from stdin')
+    js.add_parser('list', help='one line per job')
+    b = js.add_parser('show', help='the task and the full report of a job')
+    b.add_argument('id')
+    b = js.add_parser('cancel', help='kill a job, or all of them')
+    b.add_argument('id', help='job number, or all')
+    b = js.add_parser('answer', help='answer the question a job is waiting on')
+    b.add_argument('id')
+    b.add_argument('text', nargs='+', help='the answer, or - to read it from stdin')
     args, extra = p.parse_known_args()
+    if 'SPARKY_JOB' in os.environ and for_the_user_only(args):
+        print('sparky: not available to a background worker', file=sys.stderr)
+        return 2
     if args.cmd == 'doctor':
         return doctor()
     if extra and args.cmd != "train":
@@ -194,7 +242,12 @@ def main():
     s, f = connect()
     status = json.loads(f.readline())
     if args.cmd == 'status':
-        print(' '.join(f'{k}={v}' for k, v in status.items() if k != 'type'))
+        print(' '.join(f'{k}={v}' for k, v in status.items() if k not in ('type', 'jobs')))
+        states = [j['state'] for j in status.get('jobs') or []]
+        if states:
+            print('jobs: ' + ', '.join(f'{states.count(x)} {x}' for x in dict.fromkeys(states)))
+    elif args.cmd == 'job':
+        return job(s, f, args)
     elif args.cmd == 'quiet':
         words = [w.lower() for w in args.action]
         if words[:1] == ['for']:
@@ -264,4 +317,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

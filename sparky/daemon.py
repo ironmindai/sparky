@@ -17,6 +17,7 @@ from datetime import datetime
 
 from .brain import Brain
 from .ears import HALLUCINATIONS, plain
+from .jobs import JobError, Jobs, listing_line, report_text, show_text
 from .quiet import clock, parse_days, parse_duration, parse_hours, window_end
 from .voice import Ambient, SentenceStream, get_sound, speakable
 
@@ -147,7 +148,13 @@ DEFAULTS = {
     # Played when it stops listening: a file name from sparky/sounds (console,
     # device, standby, reactor), a synthesised one (glide, spin, drop), or ''.
     'dormant_sound': 'console',
+    # Background jobs (`sparky job`): how many workers may run at once.
+    'jobs_max': 4,
+    # A background job still running after this many minutes is killed and reported as failed.
+    'job_timeout_minutes': 60,
 }
+# How long a gap must last before a job report is spoken into it.
+REPORT_SETTLE = 0.6
 
 # Stop words that are also just things people mutter. They silence Sparky while
 # it is talking, but do not abort a job it is quietly working on.
@@ -271,6 +278,15 @@ class Sparky:
                            effort=cfg['effort'] or None)
         self.brain.persona_file = os.path.join(HERE, 'persona.md')
         self.brain.persona_local = os.path.join(CONFIG_DIR, 'persona.local.md')
+        # its own cwd: `sparky history` archives every session of workspace/, and workers are not conversations
+        self.jobs = Jobs(self.jobs_changed, self.on_job_report, model=cfg['model'] or None,
+                         effort=cfg['effort'] or None, chrome=cfg['chrome'],
+                         workdir=os.path.join(DATA, 'jobs-workspace'),
+                         persona_files=[os.path.join(HERE, 'worker.md'), os.path.join(CONFIG_DIR, 'persona.local.md')],
+                         max_running=cfg['jobs_max'], timeout_minutes=cfg['job_timeout_minutes'])
+        self.reports = []           # (job id, text) waiting for a gap to be told to the brain
+        self.report_watch = None
+        self.resetting = False
 
     # -- events out ---------------------------------------------------------
     async def emit(self, event):
@@ -341,7 +357,7 @@ class Sparky:
                 'mic': (getattr(self.ears, 'source', None) or 'default (no echo cancelling)') if self.ears else None,
                 'voice': self.cfg['voice'] if self.voice else None,
                 'talking': bool(self.voice and self.voice.pending),   # true even while it is held back
-                'mined': mined_count(),
+                'mined': mined_count(), 'jobs': self.jobs.listing(),
                 'face': self.cfg['face'], 'face_idle': self.cfg['face_idle_seconds'],
                 'face_renderer': self.cfg['face_renderer'], 'face_color': self.cfg['face_color'],
                 'trained': sorted(f[:-4].replace('_', ' ') for f in os.listdir(WAKE_MODELS) if f.endswith('.npz'))
@@ -682,11 +698,17 @@ class Sparky:
 
     # -- actions ------------------------------------------------------------
     async def ask(self, text, heard=None):
+        self._new_turn()
+        await self.emit({'type': 'heard', 'text': heard or text})
+        await self._send(text)
+
+    def _new_turn(self):
         self.floor_open = False     # the conversation goes on; no power-down
         self.halting = False
         self.on_hold = False
         self.reply_text = ''
-        await self.emit({'type': 'heard', 'text': heard or text})
+
+    async def _send(self, text):
         self.sentences = SentenceStream()
         await self.brain.ask(text)
         self.working_sound(True)
@@ -709,7 +731,14 @@ class Sparky:
         self.working_sound(False)
         if self.voice and announce:
             self.voice.stop()
-        await self.brain.reset()
+        self.resetting = True       # no report may slip into the session on its way out
+        try:
+            await self.jobs.clear()
+            await self.brain.reset()
+            await self.jobs.clear()     # anything the old session started while it was dying
+            self.reports = []
+        finally:
+            self.resetting = False
         self.archive()
         self.history = []
         self.attentive_until = 0
@@ -718,6 +747,99 @@ class Sparky:
         if announce:
             self.say(['Done.'])
         await self.set_state()
+
+    # -- background jobs -------------------------------------------------------
+    def jobs_changed(self):
+        asyncio.ensure_future(self.emit({'type': 'jobs', 'jobs': self.jobs.listing()}))
+
+    async def job_command(self, msg):
+        """`sparky job ...` -> (ok, the text the command line prints)."""
+        action = msg.get('action')
+        self.jobs.max_running = self.cfg['jobs_max']        # both can be changed live with `sparky set`
+        self.jobs.timeout_minutes = self.cfg['job_timeout_minutes']
+        try:
+            if action == 'start':
+                task = str(msg.get('task') or '').strip()
+                if not task:
+                    return False, 'sparky: no task given'
+                job = self.jobs.start(task, msg.get('title'))
+                return True, f'job {job.id} started: {job.title}'
+            if action == 'list':
+                now = time.time()
+                return True, '\n'.join(listing_line(j, now) for j in self.jobs.listing()) or 'no jobs'
+            if action == 'cancel' and msg.get('id') == 'all':
+                count = await self.jobs.cancel_all()
+                self.reports = [r for r in self.reports    # a cancelled job reports nothing
+                                if not (j := self.jobs.get(r[0])) or j.state != 'cancelled']
+                return True, f'cancelled {count} jobs'
+            try:
+                job_id = int(msg.get('id'))
+            except (TypeError, ValueError):
+                return False, 'no such job'
+            if action == 'show':
+                job = self.jobs.get(job_id)
+                return (True, show_text(job)) if job else (False, 'no such job')
+            if action == 'cancel':
+                await self.jobs.cancel(job_id)
+                self.reports = [r for r in self.reports if r[0] != job_id]
+                return True, f'job {job_id} cancelled'
+            if action == 'answer':
+                text = str(msg.get('text') or '').strip()
+                if not text:
+                    return False, 'sparky: no answer given'
+                self.jobs.answer(job_id, text)
+                self.reports = [r for r in self.reports if r[0] != job_id]     # the question is settled
+                return True, f'job {job_id} resumed'
+            return False, f'sparky: unknown job command {action!r}'
+        except JobError as e:
+            return False, str(e)
+
+    async def on_job_report(self, job):
+        self.reports.append((job.id, report_text(job)))
+        if self.report_watch is None or self.report_watch.done():
+            self.report_watch = asyncio.create_task(self.watch_reports())
+
+    def at_gap(self):
+        """May Sparky speak up unasked: nobody is talking or expected to, and it has nothing else in hand."""
+        return not (self.quiet or self.deaf or self.resetting or self.brain.busy or self.hearing
+                    or (self.voice and self.voice.pending) or time.monotonic() < self.attentive_until)
+
+    async def watch_reports(self):
+        """Runs while reports are queued. The gap has to last: "stopped hearing" comes just before the
+        words themselves, and the end of speech just before the follow-up window opens."""
+        since = None
+        while self.reports:
+            if not self.at_gap():
+                since = None
+            elif since is None:
+                since = time.monotonic()
+            elif time.monotonic() - since >= REPORT_SETTLE:
+                since = None
+                try:
+                    await self.deliver_reports()
+                except Exception as e:  # noqa: BLE001 - the reports are still queued; try again shortly
+                    print('could not deliver a job report:', e, flush=True)
+                    await asyncio.sleep(5)
+            await asyncio.sleep(0.2)
+
+    async def deliver_reports(self):
+        """Tell the brain everything that is queued, in one message, if this is a gap."""
+        if not self.reports or not self.at_gap():
+            return False
+        queued, self.reports = self.reports, []
+        text = '\n\n'.join(t for _, t in queued)
+        self._new_turn()
+        self.t_heard = None         # nobody spoke: nothing to time the reply against
+        await self.emit({'type': 'job_report', 'text': text})     # not 'heard', and no chime
+        try:
+            await self._send(text)
+        except Exception:
+            self.brain.busy = False
+            self.reports = queued + self.reports
+            raise
+        for job_id, _ in queued:
+            print(f'job {job_id} report delivered', flush=True)
+        return True
 
     def archive(self):
         """Distil finished sessions into the searchable archive (`sparky history`)."""
@@ -870,7 +992,13 @@ class Sparky:
     # -- brain events -------------------------------------------------------
     async def on_brain(self, e):
         kind = e['type']
-        if kind == 'delta':
+        if kind == 'turn':          # one nobody asked for (the brain's own background command ended)
+            self.floor_open = False
+            self.reply_text = ''
+            self.sentences = SentenceStream()
+            self.working_sound(True)
+            await self.set_state()
+        elif kind == 'delta':
             if self.halting:
                 return
             self.trace('first words from Claude')
@@ -1039,6 +1167,9 @@ class Sparky:
                         self.level_clients.add(writer)
                 elif cmd == 'stop':
                     await self.stop()
+                elif cmd == 'job':
+                    ok, text = await self.job_command(msg)
+                    writer.write((json.dumps({'type': 'note', 'ok': ok, 'text': text}) + '\n').encode())
                 elif cmd == 'train':
                     await self.train(msg.get('words') or ['sparky', 'stop'], retrain=bool(msg.get('retrain')))
                 elif cmd == 'train_cancel':
@@ -1114,10 +1245,19 @@ async def main():
     sparky.archive()
     await sparky.set_state()
     asyncio.ensure_future(sparky.watch_quiet())
+    loop = asyncio.get_running_loop()
+
+    def terminate():
+        sparky.jobs.kill_now()      # workers have process groups of their own
+        loop.remove_signal_handler(signal.SIGTERM)      # back to the default, and die of it
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    loop.add_signal_handler(signal.SIGTERM, terminate)
     try:
         async with server:
             await server.serve_forever()
     finally:
+        await sparky.jobs.clear()
         await sparky.brain.stop()
 
 

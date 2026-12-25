@@ -132,3 +132,9 @@
 # Played when it stops listening: a file name from sparky/sounds (console, device, standby, 
 # reactor), a synthesised one (glide, spin, drop), or ''.
 # dormant_sound = "console"
+
+# Background jobs (`sparky job`): how many workers may run at once.
+# jobs_max = 4
+
+# A background job still running after this many minutes is killed and reported as failed.
+# job_timeout_minutes = 60

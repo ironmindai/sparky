@@ -16,6 +16,8 @@ extra API bill; it uses your Claude Code login.
 - **Full control of the machine.** It runs Claude Code with the shell and the bundled
   [`desk`](docs/desk.md) toolkit (screenshots, accessibility trees, mouse, keyboard, windows), so it can use
   any graphical app, not just terminals.
+- **Stays available during long tasks.** Installs, downloads and research go to background workers, several
+  at once; it tells you when each one is done, or asks when it needs a decision.
 - **Natural local voice.** [Kokoro](https://github.com/thewh1teagle/kokoro-onnx) or
   [Piper](https://github.com/OHF-Voice/piper1-gpl) text-to-speech, spoken sentence by sentence as the answer
   arrives. Speech recognition is [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Runs on a CPU.
@@ -77,12 +79,14 @@ Say **"Sparky, what time is it?"** The first answer takes a few seconds while Cl
 |---|---|
 | "Sparky, ..." | Takes the request. After it answers a question you can reply without the name for a few seconds. |
 | "Sparky" (alone) | Chimes and listens for your next sentence. |
-| "Stop" (any time, even over its voice) | Stops talking or abandons the task, and goes dormant until it hears its name. |
+| "Stop" (any time, even over its voice) | Stops talking or abandons what it is doing right now, and goes dormant until it hears its name. Background jobs carry on. |
 | *anything* while it talks | It pauses while you speak; if it was just a remark it carries on, a question replaces what it was doing. |
-| "Sparky, new session" / "start over" | Forgets this conversation and starts fresh (it says "Done."). |
+| "Sparky, new session" / "start over" | Forgets this conversation, cancels all background jobs and starts fresh (it says "Done."). |
 | "That will be all" / "goodbye" | Ends the conversation. |
 | "Sparky, show yourself / go full screen / hide" | Controls the orb. |
 | "Sparky, what did we talk about yesterday?" | Searches its archive of past conversations. |
+| "Sparky, install Bambu Studio" (anything slow) | Starts a background job, says so, and reports when it is done. |
+| "Sparky, what are you working on?" / "cancel the install" | Lists the running jobs / cancels one (or "cancel everything"). |
 
 From a terminal:
 
@@ -95,6 +99,7 @@ sparky quiet on | off | for 2h                  # stop listening entirely, for a
 sparky set quiet_hours 22:00-07:00              # ...or every night
 sparky face show | full | hide | auto | away    # the orb
 sparky history list --date yesterday            # past conversations
+sparky job list | show 3 | cancel 3             # background jobs (also: start, answer)
 sparky train sparky stop                        # guided voice training
 sparky doctor
 ```
@@ -148,8 +153,12 @@ Everything personal lives outside the repository, in `~/.config/sparky/`:
 disabled (`--dangerously-skip-permissions`) because nobody can click "allow" with dirty hands. Treat it like
 giving a very capable assistant your keyboard.
 
+Background workers run with permission prompts disabled too, unattended, possibly several at once, and carry on
+after you have stopped talking. They are told to ask before anything destructive or outward-facing.
+
 - Install it on a machine and account where that is acceptable. Do not run it as an administrator.
-- It is told to confirm destructive or outward-facing actions by voice, but that is an instruction, not a guarantee.
+- It and its workers are told to confirm destructive or outward-facing actions with you, but that is an
+  instruction, not a guarantee.
 - **Anyone who can speak to the microphone can instruct it.** The trained wake word is tuned to your voice, but
   it is not a security feature.
 - Audio is processed locally. Only the *text of requests addressed to Sparky* (and whatever it reads or does to
@@ -167,7 +176,7 @@ giving a very capable assistant your keyboard.
                                       └──► Whisper (speech → text) ──────┤
                                                                          ▼
  speakers ◄── Kokoro / Piper (text → speech) ◄── daemon ◄──► Claude Code (headless, desk skill)
-                                         │  ▲
+                                         │  ▲       └─◄──► background workers (long tasks)
                               level + state events   commands
                                          ▼  │
                          shell extension: top-bar menu · the orb · training panel

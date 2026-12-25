@@ -118,7 +118,13 @@ class Brain:
         elif kind == 'stream_event' and not e.get('parent_tool_use_id'):
             ev = e.get('event', {})
             delta = ev.get('delta', {})
-            if ev.get('type') == 'content_block_delta' and delta.get('type') == 'text_delta':
+            if ev.get('type') == 'message_start' and not self.busy:
+                # A turn nobody asked for (its own background command ended). Keyed on the start of a
+                # message, so the tail of an interrupted turn cannot set it.
+                self.busy = True
+                self._text = []
+                await self.emit({'type': 'turn'})
+            elif ev.get('type') == 'content_block_delta' and delta.get('type') == 'text_delta':
                 self._text.append(delta['text'])
                 await self.emit({'type': 'delta', 'text': delta['text']})
             elif ev.get('type') == 'content_block_stop':
