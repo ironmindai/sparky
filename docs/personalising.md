@@ -47,7 +47,7 @@ Quiet hours are 22:00 to 07:00: keep answers to one short sentence then.
 
 - `config.toml` ([every option](configuration.md)): voice, speaking speed, wake-word spellings, stop words, the
   orb's colour, how long before the screen takeover.
-- Sound effects: any `NAME.raw` file (22,050 Hz, mono, signed 16-bit little-endian) in `sparky/sounds/` can be
+- Sound effects: any `NAME.raw` file (22,050 Hz, mono, signed 16-bit little-endian) in `~/.local/share/sparky/sounds/` (or `sparky/sounds/`) can be
   chosen with `wake_sound`, `working_sound` or `dormant_sound`. `tools/make-sounds.py` can generate a set with
   ElevenLabs (you supply an API key); by default Sparky uses simple built-in tones.
 - The `desk` skill's knowledge base (`skill/desk/kb/`): notes on how to drive particular applications. Agents add

@@ -84,18 +84,32 @@ SOUNDS = {
     'drop': tone([(660, 0.06)], volume=0.2) + sweep(660, 330, 0.30, curve=0.9, fade=1.6),
 }
 
-# Recorded effects in sounds/*.raw join the synthesised ones, by file name.
-_SOUNDS = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'sounds')
-for _name in sorted(os.listdir(_SOUNDS)) if os.path.isdir(_SOUNDS) else []:
-    if _name.endswith('.raw'):
-        with open(os.path.join(_SOUNDS, _name), 'rb') as _f:
-            SOUNDS[_name[:-4]] = _f.read()
+# Recorded effects join the synthesised ones, by file name. Two places are searched: your own folder
+# (~/.local/share/sparky/sounds, which updates never touch) and sparky/sounds in the install.
+_USER_SOUNDS = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'sparky', 'sounds')
+_SOUND_DIRS = [_USER_SOUNDS, os.path.join(os.path.dirname(os.path.realpath(__file__)), 'sounds')]
+
+
+def _find_sound(name):
+    for folder in _SOUND_DIRS:
+        path = os.path.join(folder, os.path.basename(name) + '.raw')
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+for _folder in reversed(_SOUND_DIRS):       # the user's folder wins
+    for _name in sorted(os.listdir(_folder)) if os.path.isdir(_folder) else []:
+        if _name.endswith('.raw'):
+            with open(os.path.join(_folder, _name), 'rb') as _f:
+                SOUNDS[_name[:-4]] = _f.read()
+
 
 def get_sound(name):
-    """A named effect, picking up files added to sounds/ after start-up."""
+    """A named effect, picking up files added to the sounds folders after start-up."""
     if name and name not in SOUNDS:
-        path = os.path.join(_SOUNDS, os.path.basename(name) + '.raw')
-        if os.path.isfile(path):
+        path = _find_sound(name)
+        if path:
             with open(path, 'rb') as f:
                 SOUNDS[name] = f.read()
     return SOUNDS.get(name)

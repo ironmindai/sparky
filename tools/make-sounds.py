@@ -8,7 +8,7 @@ with the results). Needs `ffmpeg`.
     ELEVENLABS_API_KEY=... python3 tools/make-sounds.py                 # everything in sparky/sounds/prompts.json
     ELEVENLABS_API_KEY=... python3 tools/make-sounds.py wake-crystal    # just one
 
-Writes sparky/sounds/NAME.raw (22,050 Hz, mono, signed 16-bit), trimmed and levelled. Then select them:
+Writes ~/.local/share/sparky/sounds/NAME.raw (22,050 Hz, mono, signed 16-bit), trimmed and levelled. Then select them:
 
     sparky set wake_sound wake-crystal
     sparky set working_sound think-softkeys
@@ -23,7 +23,7 @@ import tempfile
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SOUNDS = os.path.join(ROOT, 'sparky', 'sounds')
+SOUNDS = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'sparky', 'sounds')
 RMS = {'think': 600, 'wake': None, 'dormant': None}      # working sounds are kept quiet
 
 
@@ -53,6 +53,7 @@ def generate(name, spec, key):
         pcm = np.clip(x * min(gain, 8.0), -32767, 32767).astype('<i2').tobytes()
     except ImportError:
         pass        # without numpy the level is left as generated
+    os.makedirs(SOUNDS, exist_ok=True)
     open(os.path.join(SOUNDS, name + '.raw'), 'wb').write(pcm)
     print(f'{name}: {len(pcm) / 2 / 22050:.1f} s')
 
@@ -63,7 +64,7 @@ def main():
         sys.exit('set ELEVENLABS_API_KEY')
     if not shutil.which('ffmpeg'):
         sys.exit('ffmpeg is required (sudo apt-get install ffmpeg)')
-    prompts = {k: v for k, v in json.load(open(os.path.join(SOUNDS, 'prompts.json'))).items() if not k.startswith('_')}
+    prompts = {k: v for k, v in json.load(open(os.path.join(ROOT, 'sparky', 'sounds', 'prompts.json'))).items() if not k.startswith('_')}
     wanted = sys.argv[1:] or list(prompts)
     for name in wanted:
         if name not in prompts:
