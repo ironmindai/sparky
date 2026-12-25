@@ -3,7 +3,6 @@ import math
 import os
 import queue
 import re
-import signal
 import struct
 import subprocess
 import threading
@@ -240,6 +239,9 @@ class Voice:
     Two threads: one turns text into sound, the other plays it, so the next
     sentence is rendered while the current one is being spoken."""
 
+    LATENCY = 0.12      # the player takes a moment to start sounding
+    REWIND = 0.15       # repeated on resume, so that no syllable is lost
+
     def __init__(self, engine, on_speaking=lambda on: None, on_idle=lambda: None, speed=lambda: 1.0,
                  on_level=lambda v: None):
         self.engine = engine
@@ -255,6 +257,7 @@ class Voice:
         self._texts = 0     # of those, how many are speech
         self._owed = False  # speech was queued: on_speaking(False) is owed when it ends
         self._player = None
+        self._cut = None     # (player, when) for the one pause() killed, as opposed to stop()
         self._lock = threading.Lock()
         self._go = threading.Event()   # cleared while paused
         self._go.set()
@@ -297,15 +300,15 @@ class Voice:
 
     def pause(self):
         """Hold mid-sentence (someone started talking); resume() or stop() follows."""
+        # Kill, never freeze: a stopped aplay stalls the audio graph and the sound card
+        # loops its last fragment as a loud buzz. _play() starts a new one on resume.
         with self._lock:
             self._go.clear()
             if self._player and self._player.poll() is None:
-                self._player.send_signal(signal.SIGSTOP)
+                self._cut = (self._player, time.monotonic())
+                self._player.kill()
 
     def resume(self):
-        with self._lock:
-            if self._player and self._player.poll() is None:
-                self._player.send_signal(signal.SIGCONT)
         self._go.set()
 
     @property
@@ -321,43 +324,65 @@ class Voice:
     def pending(self):
         return self.speaking or not self._q.empty() or not self._ready.empty()
 
-    def _meter(self, pcm, rate, player):
+    def _meter(self, pcm, rate, done):
         """Report how loud the speech is at each moment, paced with the playback and held while paused."""
         import numpy as np
         x = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
         n = max(1, rate // 30)
         frames = x[:len(x) // n * n].reshape(-1, n)
         env = np.clip(np.sqrt((frames ** 2).mean(axis=1)) / 7000.0, 0.0, 1.0)
-        played, last = -0.12, time.monotonic()      # the player takes a moment to start sounding
-        while player.poll() is None:
+        played, last = -self.LATENCY, time.monotonic()
+        while not done.is_set():
             time.sleep(1 / 30)
             now = time.monotonic()
-            if self._go.is_set():
+            going = self._go.is_set()
+            if going:
                 played += now - last
             last = now
             i = int(played * 30)
             if i >= len(env):
                 break
             if i >= 0:
-                self.on_level(float(env[i]))
+                self.on_level(float(env[i]) if going else 0.0)
         self.on_level(0.0)
 
-    def _play(self, pcm, rate, meter=False):
-        with self._lock:
-            self._player = subprocess.Popen(
-                ['aplay', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', str(rate), '-c', '1'],
-                stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            player = self._player
-            if not self._go.is_set():       # paused in the instant before it started
-                player.send_signal(signal.SIGSTOP)
+    def _play(self, pcm, rate, gen, meter=False):
+        """Play one piece to the end, picking up where it left off after each pause; stop() ends it."""
+        done = threading.Event()    # one meter for the whole piece, however many players it takes
         if meter:
-            threading.Thread(target=self._meter, args=(pcm, rate, player), daemon=True, name='meter').start()
+            threading.Thread(target=self._meter, args=(pcm, rate, done), daemon=True, name='meter').start()
         try:
-            player.stdin.write(pcm)
-            player.stdin.close()
-        except BrokenPipeError:
-            pass
-        player.wait()
+            offset = 0
+            while offset < len(pcm):
+                self._go.wait()
+                with self._lock:        # pause() and stop() see the new player, or we see them
+                    if gen != self._gen:
+                        return
+                    if not self._go.is_set():
+                        continue
+                    player = self._player = subprocess.Popen(
+                        ['aplay', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', str(rate), '-c', '1'],
+                        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    began = time.monotonic()
+                try:
+                    player.stdin.write(pcm[offset:])
+                except BrokenPipeError:
+                    pass
+                try:
+                    player.stdin.close()
+                except BrokenPipeError:
+                    pass
+                player.wait()
+                with self._lock:
+                    cut, self._cut = self._cut, None
+                # a return code of 0 or more: it finished by itself just as the pause arrived
+                if not cut or cut[0] is not player or player.returncode >= 0:
+                    return
+                heard = cut[1] - began - self.LATENCY - self.REWIND
+                # whole samples only: an odd offset would turn the rest into noise
+                offset = min(len(pcm), offset + 2 * max(0, int(heard * rate)))
+        finally:
+            done.set()
 
     def _render(self):
         while True:
@@ -382,7 +407,7 @@ class Voice:
                     live = True
                     self.on_speaking(True)
                 try:
-                    self._play(pcm, rate, meter=(kind == 'text'))
+                    self._play(pcm, rate, gen, meter=(kind == 'text'))
                 except Exception as e:  # noqa: BLE001
                     print('voice error:', e, flush=True)
             with self._lock:
