@@ -157,3 +157,8 @@
 
 # It gives up after this many seconds, however far you got.
 # keyboard_seconds = 100
+
+# Show each character for a moment as it is typed. Off: only a dot per character appears, and the 
+# overlay is never told which keys were pressed. `sparky keyboard --peek` turns it on for one 
+# session.
+# keyboard_peek = false

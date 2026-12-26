@@ -75,7 +75,7 @@ def build_layout():
 class OneEuro:
     """Speed-adaptive smoothing: steady when the finger rests, quick when it moves (Casiez et al.)."""
 
-    def __init__(self, mincutoff=1.2, beta=6.0, dcutoff=1.0):
+    def __init__(self, mincutoff=2.0, beta=15.0, dcutoff=1.0):
         self.mincutoff, self.beta, self.dcutoff = mincutoff, beta, dcutoff
         self.x = self.dx = self.t = None
 

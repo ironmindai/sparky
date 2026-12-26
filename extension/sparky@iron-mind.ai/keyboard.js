@@ -16,7 +16,7 @@ const WHITE = [255, 250, 240];
 export const BONES = [];
 for (let f = 0; f < 5; f++) for (let j = 0; j < 3; j++) BONES.push([1 + 4 * f + j, 2 + 4 * f + j]);
 BONES.push([0, 1], [0, 5], [5, 9], [9, 13], [13, 17], [0, 17]);
-export const BAND = 0.26;           // height of the readout strip above the keys, as a fraction of the keys' height
+export const BAND = 0.17;           // height of the readout strip above the keys, as a fraction of the keys' height
 
 const mix = (a, b, f) => a.map((v, i) => v + (b[i] - v) * f);
 const smooth = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
@@ -57,11 +57,12 @@ export class KeyboardView {
         this.presence = 0; this.presenceTarget = 1;
         this.glows = new Map();
         this.shown = [];
+        this.peek = null; this.peekA = 0;
         this.skel = []; this.skelTarget = []; this.skelAlpha = 0;      // detected hands: 21 (x, y) landmarks each
         this.live = false;              // frames are arriving
     }
 
-    get visible() { return this.presence > 0.004 || this.presenceTarget > 0; }
+    get visible() { return this.presence > 0.03 || this.presenceTarget > 0; }
     setPresence(p) { this.presenceTarget = p; }
     setColor(rgb) { this.color = rgb; this.glows.clear(); }
 
@@ -99,6 +100,7 @@ export class KeyboardView {
         this.live = true;
         this.tips = f.tips ?? [];
         this.shift = !!f.shift; this.caps = !!f.caps; this.typed = f.typed ?? 0;
+        this.peek = f.peek ?? null;         // only present when the session was started with --peek
         this.skelTarget = f.skel ?? [];
         this.hands = f.hands ?? this.tips.length; this.error = f.error ?? null; this.fps = f.fps ?? 0;
         for (const p of f.press ?? []) {
@@ -113,7 +115,8 @@ export class KeyboardView {
     update(dt) {
         dt = Math.min(dt, 0.1);
         this.t += dt;
-        this.presence += (this.presenceTarget - this.presence) * (1 - Math.exp(-dt / 0.35));
+        // In over about a fifth of a second, out faster: closing it should feel instant.
+        this.presence += (this.presenceTarget - this.presence) * (1 - Math.exp(-dt / (this.presenceTarget > this.presence ? 0.09 : 0.06)));
         const ease = (v, target, tau) => v + (target - v) * (1 - Math.exp(-dt / tau));
         const near = new Map(), focus = new Map(), latched = new Set();
         for (const tip of this.tips) {
@@ -141,7 +144,7 @@ export class KeyboardView {
         this.ripples = this.ripples.filter(r => r.q < 1);
         // What is drawn glides toward where the tracker says the fingertip is (it reports 15 to 30 times a second;
         // the screen redraws far faster), so the point moves smoothly instead of in steps.
-        const a = 1 - Math.exp(-dt / 0.05);
+        const a = 1 - Math.exp(-dt / 0.03);
         this.tips.forEach((tip, i) => {
             const prev = this.shown[i];
             const jump = !prev || Math.hypot(prev.x - tip.x, prev.y - tip.y) > 0.3;
@@ -150,7 +153,7 @@ export class KeyboardView {
         });
         this.shown.length = this.tips.length;
         // The skeletons glide the same way, and fade out a moment after the hand leaves.
-        const tgt = this.skelTarget, b = 1 - Math.exp(-dt / 0.04);
+        const tgt = this.skelTarget, b = 1 - Math.exp(-dt / 0.025);
         tgt.forEach((arr, h) => {
             const cur = this.skel[h];
             if (!cur || cur.length !== arr.length) this.skel[h] = Float32Array.from(arr);
@@ -158,6 +161,7 @@ export class KeyboardView {
         });
         if (tgt.length) this.skel.length = tgt.length;
         this.skelAlpha += ((tgt.length ? 1 : 0) - this.skelAlpha) * (1 - Math.exp(-dt / 0.15));
+        this.peekA += ((this.peek ? 1 : 0) - this.peekA) * (1 - Math.exp(-dt / 0.06));
         if (!tgt.length && this.skelAlpha < 0.02) this.skel = [];
     }
 

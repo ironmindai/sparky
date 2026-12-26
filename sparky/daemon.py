@@ -164,6 +164,9 @@ DEFAULTS = {
     'keyboard_camera': 'auto',
     # It gives up after this many seconds, however far you got.
     'keyboard_seconds': 100,
+    # Show each character for a moment as it is typed. Off: only a dot per character appears, and the overlay is
+    # never told which keys were pressed. `sparky keyboard --peek` turns it on for one session.
+    'keyboard_peek': False,
 }
 # How long a gap must last before a job report is spoken into it.
 REPORT_SETTLE = 0.6
@@ -292,6 +295,7 @@ class Sparky:
         self.brain.persona_local = os.path.join(CONFIG_DIR, 'persona.local.md')
         # its own cwd: `sparky history` archives every session of workspace/, and workers are not conversations
         self.kbd = None             # the virtual keyboard's process while one is up
+        self.kbd_closed = False     # it was closed on purpose (no report is wanted)
         self.jobs = Jobs(self.jobs_changed, self.on_job_report, model=cfg['model'] or None,
                          effort=cfg['effort'] or None, chrome=cfg['chrome'],
                          workdir=os.path.join(DATA, 'jobs-workspace'),
@@ -741,33 +745,28 @@ class Sparky:
         await self.set_state()
 
     # -- the virtual keyboard -------------------------------------------------------------------
-    async def keyboard(self, reader):
-        """Run sparky.kbd until it ends, and return (ok, sentence). It types into the focused window itself; all
-        that comes back here is how it ended and how many characters, never which. Ends it if the caller goes."""
-        if self.kbd and self.kbd.returncode is None:
-            return False, 'the keyboard is already up'
+    # `sparky keyboard` starts it and returns at once, so the brain can say "go ahead" and end its turn instead of
+    # being tied up while the user types. With --report the brain is told how it ended (like a job report); with
+    # --wait the call blocks until it ends (for scripts). The tracker types into the focused window itself; all that
+    # ever comes back here is how it ended and how many characters, never which.
+    def kbd_spawn(self, peek):
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         python = os.path.join(here, '.venv-kbd', 'bin', 'python')
         if not os.path.exists(python):
-            return False, 'the virtual keyboard is not installed: run ./install.sh'
+            return None, 'the virtual keyboard is not installed: run ./install.sh'
         args = [python, '-m', 'sparky.kbd', '--json', '--camera', str(self.cfg['keyboard_camera']),
                 '--dwell', str(self.cfg['keyboard_dwell']), '--seconds', str(self.cfg['keyboard_seconds'])]
-        proc = self.kbd = await asyncio.create_subprocess_exec(
+        if peek or self.cfg['keyboard_peek']:
+            args.append('--peek')
+        return asyncio.create_subprocess_exec(
             *args, cwd=here, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
-        out = asyncio.ensure_future(proc.stdout.read())
-        gone = asyncio.ensure_future(reader.read(1))        # the client sends nothing more: this is its hang-up
+            stderr=asyncio.subprocess.DEVNULL, start_new_session=True), None
+
+    @staticmethod
+    def kbd_result(raw):
+        """(ok, sentence) from what the tracker printed."""
         try:
-            await asyncio.wait({out, gone}, return_when=asyncio.FIRST_COMPLETED)
-            if not out.done():
-                self.kill_keyboard()
-                return False, 'cancelled'
-            await proc.wait()
-        finally:
-            gone.cancel()
-            self.kbd = None
-        try:
-            r = json.loads((out.result().decode().strip().splitlines() or ['{}'])[-1])
+            r = json.loads((raw.decode().strip().splitlines() or ['{}'])[-1])
         except ValueError:
             r = {}
         n = r.get('characters', 0)
@@ -780,12 +779,66 @@ class Sparky:
             return False, f'timed out after {n} characters, the user did not finish'
         return False, 'the keyboard failed: ' + str(r.get('reason') or 'it stopped unexpectedly')
 
-    def kill_keyboard(self):
+    async def keyboard_start(self, peek=False, report=False):
+        """Bring the keyboard up and return immediately."""
         if self.kbd and self.kbd.returncode is None:
+            return False, 'the keyboard is already up'
+        coro, problem = self.kbd_spawn(peek)
+        if problem:
+            return False, problem
+        proc = self.kbd = await coro
+        self.kbd_closed = False
+        asyncio.create_task(self.keyboard_watch(proc, report))
+        text = 'the keyboard is up and the user is typing. Say one short line ("Keyboard is up, go ahead.") and end your turn; do not wait for it or check on it.'
+        if report:
+            text += ' A [keyboard report] message will arrive when they finish.'
+        return True, text
+
+    async def keyboard_watch(self, proc, report):
+        raw = await proc.stdout.read()
+        await proc.wait()
+        if self.kbd is proc:
+            self.kbd = None
+        if not report or self.kbd_closed or self.resetting:
+            return                  # closed on purpose, or the session is gone: nobody is waiting for it
+        ok, text = self.kbd_result(raw)
+        self.reports.append(('keyboard', f'[keyboard report] {text}'))
+        if self.report_watch is None or self.report_watch.done():
+            self.report_watch = asyncio.create_task(self.watch_reports())
+
+    async def keyboard(self, reader, peek=False):
+        """The blocking form (`sparky keyboard --wait`): returns (ok, sentence) when it ends. A hang-up ends it."""
+        if self.kbd and self.kbd.returncode is None:
+            return False, 'the keyboard is already up'
+        coro, problem = self.kbd_spawn(peek)
+        if problem:
+            return False, problem
+        proc = self.kbd = await coro
+        self.kbd_closed = False
+        out = asyncio.ensure_future(proc.stdout.read())
+        gone = asyncio.ensure_future(reader.read(1))        # the client sends nothing more: this is its hang-up
+        try:
+            await asyncio.wait({out, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not out.done():
+                self.kill_keyboard()
+                return False, 'cancelled'
+            await proc.wait()
+        finally:
+            gone.cancel()
+            if self.kbd is proc:
+                self.kbd = None
+        return self.kbd_result(out.result())
+
+    def kill_keyboard(self):
+        """Close it now. Returns whether there was one."""
+        if self.kbd and self.kbd.returncode is None:
+            self.kbd_closed = True
             try:
                 os.killpg(self.kbd.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            return True
+        return False
 
     async def reset(self, announce=True):
         self.kill_keyboard()
@@ -1233,9 +1286,16 @@ class Sparky:
                     ok, text = await self.job_command(msg)
                     writer.write((json.dumps({'type': 'note', 'ok': ok, 'text': text}) + '\n').encode())
                 elif cmd == 'keyboard':
-                    ok, text = await self.keyboard(reader)
+                    if msg.get('wait'):
+                        ok, text = await self.keyboard(reader, peek=bool(msg.get('peek')))
+                        writer.write((json.dumps({'type': 'note', 'ok': ok, 'text': text}) + '\n').encode())
+                        break
+                    ok, text = await self.keyboard_start(peek=bool(msg.get('peek')), report=bool(msg.get('report')))
                     writer.write((json.dumps({'type': 'note', 'ok': ok, 'text': text}) + '\n').encode())
-                    break
+                elif cmd == 'keyboard_close':
+                    closed = self.kill_keyboard()
+                    writer.write((json.dumps({'type': 'note', 'ok': True,
+                                              'text': 'keyboard closed' if closed else 'the keyboard was not up'}) + '\n').encode())
                 elif cmd == 'train':
                     await self.train(msg.get('words') or ['sparky', 'stop'], retrain=bool(msg.get('retrain')))
                 elif cmd == 'train_cancel':

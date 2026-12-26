@@ -18,6 +18,7 @@ uniform vec3 COL;
 uniform vec4 K[${MAX_KEYS}];    // each key: x, y, w, h in px (w = 0 ends the list)
 uniform vec4 S[${MAX_KEYS}];    // each key: focus, dwell progress, latched, press pop
 uniform vec4 T[2];              // fingertips: x, y, progress, opacity
+uniform vec4 X;                 // x: 1 while the last character is shown in place of the last dot
 uniform vec4 R[4];              // ripples: x, y, progress (negative = unused), 0
 uniform vec2 L[42];             // the two detected hands: 21 landmarks each, in px
 uniform vec4 HB[2];             // and each hand's box (minx, miny, maxx, maxy); an empty box = no hand
@@ -44,7 +45,8 @@ const FRAGMENT = `
         float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;     // 0 on the outline, negative inside
         vec3 base = mix(COL, green, s.z * 0.85);
         float focus = smoothstep(0.55, 1.0, s.x);       // only the key under the fingertip, not its neighbours
-        light += base * (1.0 - smoothstep(-1.5, 1.5, sd)) * (0.07 * focus + 0.06 * s.z + 0.04 * s.w) * pres;
+        float cap = 1.0 - smoothstep(-1.5, 1.5, sd);
+        light += vec3(1.0, 0.97, 0.92) * cap * 0.07 * focus * pres + mix(COL, green, 0.6) * cap * (0.07 * s.z + 0.14 * s.w) * pres;
         if (abs(sd) < 0.12 * U && (focus > 0.01 || s.y > 0.0 || s.z > 0.05 || s.w > 0.01)) {
             float prog = s.y;
             float fr = fract(atan(d0.x / hs.x, -d0.y / hs.y) / 6.2831853);      // 0 at the top, clockwise
@@ -63,7 +65,13 @@ const FRAGMENT = `
                 sparks += kk * kk * (0.82 + 0.18 * sin(t * (1.3 + h1) + h1 * 40.0));
             }
             float ring = exp(-pow(sd / (0.03 * U), 2.0));
-            light += col * sparks * ring * (0.40 * focus + 0.30 * s.z + 0.30 * s.w + 1.3 * lit) * pres;
+            // The countdown is a clean line that draws itself round the key, with a bright head and a little dust.
+            float line = exp(-pow(sd / (0.016 * U), 2.0));
+            float head = exp(-pow((fr - prog) / 0.02, 2.0)) * step(0.002, prog) * exp(-pow(sd / (0.05 * U), 2.0));
+            float track = 0.10 * focus + 0.35 * s.z + 0.30 * s.w;
+            light += col * line * (track + 1.0 * lit) * pres;
+            light += mix(col, white, 0.5) * head * 0.9 * pres;
+            light += col * sparks * ring * (0.18 * focus + 0.10 * s.z + 0.15 * s.w + 0.35 * lit) * pres;
         }
     }
 
@@ -103,7 +111,7 @@ const FRAGMENT = `
         for (int i = 0; i < 21; i++)
             dj = min(dj, length(p - L[h * 21 + i]));
         float v = 0.38 * exp(-pow(dl / (0.011 * U), 2.0)) + 0.55 * (1.0 - smoothstep(0.022 * U, 0.034 * U, dj));
-        light += mix(COL, white, 0.6) * v * H.w * pres;
+        light += mix(COL, white, 0.6) * v * 0.75 * H.w * pres;
     }
 
     // Ripples from keys just pressed.
@@ -121,6 +129,7 @@ const FRAGMENT = `
         for (int i = 0; i < 30; i++) {
             float fi = float(i);
             if (fi >= cnt) break;
+            if (X.x > 0.5 && fi >= cnt - 1.0) break;
             vec2 d = p - vec2(G.x * 0.5 + (fi - (cnt - 1.0) * 0.5) * step_, H.x * 0.5);
             float rr = length(d);
             light += mix(COL, white, 0.3) * (0.5 * exp(-pow(rr / (0.16 * U), 2.0)) + 0.9 * (1.0 - smoothstep(0.04 * U, 0.06 * U, rr))) * pres;
@@ -203,7 +212,7 @@ export class GpuKeyboard {
             HB[h * 4] = x0 - m; HB[h * 4 + 1] = y0 - m; HB[h * 4 + 2] = x1 + m; HB[h * 4 + 3] = y1 + m;
         }
         if (this._loc === null || this._loc.some(l => l < 0)) {
-            const loc = ['G', 'H', 'COL', 'K', 'S', 'T', 'R', 'L', 'HB'].map(n => this.fx.get_uniform_location(n));
+            const loc = ['G', 'H', 'COL', 'K', 'S', 'T', 'R', 'L', 'HB', 'X'].map(n => this.fx.get_uniform_location(n));
             if (loc.some(l => l < 0))
                 return;             // the pipeline is built on the first paint
             this._loc = loc;
@@ -218,5 +227,6 @@ export class GpuKeyboard {
         f.set_uniform_float(l[6], 4, R);
         f.set_uniform_float(l[7], 2, L);
         f.set_uniform_float(l[8], 4, HB);
+        f.set_uniform_float(l[9], 4, [v.peek && v.typed > 0 && v.typed <= 30 ? 1 : 0, 0, 0, 0]);
     }
 }

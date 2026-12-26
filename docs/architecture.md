@@ -121,9 +121,12 @@ for 0.7 seconds (`keyboard_dwell`) and the ring of sparks around it fills up; at
   unit-tested (`tests/test_kbd.py`).
 - **The brain never learns the secret.** Keystrokes go from the tracker down a pipe to `desk/inject.py` (Mutter
   RemoteDesktop) and straight into the focused window. The overlay socket carries a count of characters, not which;
-  the only thing `sparky keyboard` prints is how it ended, for example `done: 14 characters typed, Enter pressed`.
+  the only thing the daemon ever learns is how it ended, for example `done: 14 characters typed, Enter pressed`.
   Background workers may not run it, and the brain's instructions forbid reading the field back.
-- **Hang-ups end it.** Saying "stop", a reset, or the command being killed ends the keyboard at once.
+- **It does not hold the assistant.** `sparky keyboard` starts the tracker and returns at once, so the brain says "go ahead"
+  and ends its turn and stays available while you type. `--report` makes the daemon tell the brain how it ended, as a
+  `[keyboard report]` message delivered at a gap like a job report; without it nobody is told. `--wait` blocks until it
+  ends (for scripts; a hang-up ends it), `--close` closes it. A reset or stopping the service closes it.
 - **Cameras.** The built-in webcam lowers its frame rate in dim light (hand tracking needs a steady one), so the
   tracker turns that off with `v4l2-ctl` while it runs and restores it. If the colour picture is too dark it moves to
   the infrared camera (grey, 15 pictures a second, sees in the dark). Hands only count when the index finger is

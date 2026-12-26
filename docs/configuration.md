@@ -54,3 +54,4 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `keyboard_dwell` | `0.7` |  | The virtual keyboard (`sparky keyboard`): hand-tracked and typed by holding a fingertip on a key. Seconds to hold a fingertip on a key to press it. |
 | `keyboard_camera` | `"auto"` |  | Which camera tracks the hand: auto (the colour one, or the infrared one when the room is dark), rgb or ir. |
 | `keyboard_seconds` | `100` |  | It gives up after this many seconds, however far you got. |
+| `keyboard_peek` | `false` |  | Show each character for a moment as it is typed. Off: only a dot per character appears, and the overlay is never told which keys were pressed. `sparky keyboard --peek` turns it on for one session. |

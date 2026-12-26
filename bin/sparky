@@ -80,9 +80,12 @@ def job(s, f, args):
     sys.exit('sparky: the daemon closed the connection')
 
 
-def keyboard(s, f):
-    """Blocks while the user types; prints how it ended (never what was typed) and exits 1 unless they finished."""
-    send(s, cmd='keyboard')
+def keyboard(s, f, args):
+    """Brings it up and returns at once (--wait: blocks while the user types and exits 1 unless they finished)."""
+    if args.close:
+        send(s, cmd='keyboard_close')
+    else:
+        send(s, cmd='keyboard', peek=args.peek, report=args.report, wait=args.wait)
     for line in f:
         e = json.loads(line)
         if e['type'] == 'note' and 'ok' in e and not e.get('replay'):
@@ -213,8 +216,12 @@ def main():
     a.add_argument('key')
     a.add_argument('value')
     sub.add_parser('tail', help='follow everything Sparky hears, does and says')
-    sub.add_parser('keyboard', help='bring up the hand-tracked on-screen keyboard and wait while the user types; '
-                   'it types into the focused window and reports only how it ended')
+    a = sub.add_parser('keyboard', help='bring up the hand-tracked on-screen keyboard and return at once; the user types '
+                       'into the focused window (it never reports what was typed)')
+    a.add_argument('--peek', action='store_true', help='show each character briefly as it is typed (never for secrets)')
+    a.add_argument('--report', action='store_true', help='send a [keyboard report] message when the user finishes')
+    a.add_argument('--wait', action='store_true', help='block until the user finishes and print how it ended (for scripts)')
+    a.add_argument('--close', action='store_true', help='close the keyboard if it is up')
     sub.add_parser('doctor', help='check that everything Sparky needs is installed and working')
     a = sub.add_parser('face', help='the orb on the desktop: show (small, bottom right), full (whole screen), hide, auto, away (get out of the way)')
     a.add_argument('mode', choices=['show', 'full', 'hide', 'auto', 'away'])
@@ -268,7 +275,7 @@ def main():
     elif args.cmd == 'job':
         return job(s, f, args)
     elif args.cmd == 'keyboard':
-        return keyboard(s, f)
+        return keyboard(s, f, args)
     elif args.cmd == 'quiet':
         words = [w.lower() for w in args.action]
         if words[:1] == ['for']:

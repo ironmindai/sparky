@@ -65,6 +65,8 @@ class Camera(threading.Thread):
         self.used = None
         self.delegate = None
         self.points, self.skels, self.stamp, self.fps, self.error = [], [], 0.0, 0.0, None
+        self.notify = None          # called (from this thread) after each picture is read: the engine runs at once
+        self.lag = 0.0              # seconds from the camera taking a picture to its hand being known
         self.stop = threading.Event()
 
     def run(self):
@@ -98,12 +100,14 @@ class Camera(threading.Thread):
             self.delegate = 'cpu'
             return make(mpt.BaseOptions.Delegate.CPU)
 
+        # The model first, the camera second: a camera opened before the model has loaded queues pictures all the
+        # while, and when the two run at the same speed that backlog never drains (half a second of delay).
+        lm = landmarker()
         kind = 'ir' if self.source == 'ir' else 'rgb'
         while not self.stop.is_set():
             cfg = IR if kind == 'ir' else RGB
             old = v4l2_set(cfg['device'], 'exposure_dynamic_framerate', 0) if kind == 'rgb' else None
             cam = av.open(cfg['device'], format='v4l2', options=cfg['options'])
-            lm = landmarker()
             self.used = kind
             n, t0, last_ms, dark, seen = 0, time.monotonic(), 0, [], 0.0
             switch = False
@@ -111,6 +115,11 @@ class Camera(threading.Thread):
                 for frame in cam.decode(video=0):
                     if self.stop.is_set():
                         break
+                    # A picture that is already old is dropped, not processed: stay on the present, never a queue.
+                    age = time.monotonic() - float(frame.pts * frame.time_base) if frame.pts is not None else 0.0
+                    if 0.07 < age < 5.0:
+                        n += 1
+                        continue
                     rgb = frame.to_ndarray(format='rgb24')
                     if kind == 'rgb' and self.source == 'auto' and n < 12:
                         dark.append(rgb.mean())
@@ -138,6 +147,10 @@ class Camera(threading.Thread):
                         if p:
                             pts.append(p)
                     self.points, self.skels, self.stamp = pts, skels, time.monotonic()
+                    if self.notify:
+                        self.notify()
+                    if frame.pts is not None:
+                        self.lag += (self.stamp - float(frame.pts * frame.time_base) - self.lag) * 0.2
                     if res.hand_landmarks:
                         seen = self.stamp
                     if n % 30 == 0:
@@ -203,7 +216,7 @@ def preflight(sim, camera):
 
 
 class Keyboard:
-    def __init__(self, sim=False, camera='auto', seconds=100, dwell=0.7, injector=None):
+    def __init__(self, sim=False, camera='auto', seconds=100, dwell=0.7, injector=None, peek=False):
         self.engine = Engine(dwell=dwell)
         self.sim = sim
         self.camera = None if sim else Camera(camera)
@@ -213,6 +226,8 @@ class Keyboard:
         self.reason = None
         self.last_activity = time.monotonic()
         self.injector = injector
+        self.peek = peek                # tell the overlay the last character typed (never for secrets unless asked)
+        self.peeked = ('', 0.0)
         self.enters = 0
         self.failure = None
 
@@ -258,11 +273,18 @@ class Keyboard:
             return
         if a.kind == 'key' and a.value == 'enter':
             self.enters += 1
+        if a.kind == 'type':
+            self.peeked = (a.value, time.monotonic())
         if self.injector:
             try:
                 self.injector.send('T' if a.kind == 'type' else 'K', a.value)
             except RuntimeError as e:
                 self.failure, self.reason = str(e), 'error'
+
+    def peeking(self, now):
+        """The character to show for a moment in place of the last dot, or None. Only ever set with --peek."""
+        char, at = self.peeked
+        return char if self.peek and char and now - at < 0.9 else None
 
     def summary(self):
         r = {'result': self.reason, 'characters': self.engine.typed, 'enter': self.enters > 0}
@@ -271,20 +293,33 @@ class Keyboard:
         return r
 
     async def run(self):
+        wake = asyncio.Event()
+        loop = asyncio.get_running_loop()
         if self.camera:
+            self.camera.notify = lambda: loop.call_soon_threadsafe(wake.set)
             self.camera.start()
         t_start = time.monotonic()
         while self.reason is None:
-            await asyncio.sleep(TICK)
+            # Run as soon as the camera has a new picture (not on a fixed beat, which adds up to a tick of delay),
+            # and at least every tick so dwell timers and the sim path keep moving.
+            try:
+                await asyncio.wait_for(wake.wait(), TICK)
+            except asyncio.TimeoutError:
+                pass
+            wake.clear()
             now = time.monotonic()
             pts = self.points(now)
             frame, actions = self.engine.update(pts, now)
             frame['hands'] = len(pts)
+            if self.peek:
+                frame['peek'] = self.peeking(now)
             fresh = self.sim and now - self.sim_stamp < STALE or self.camera and now - self.camera.stamp < STALE
             frame['skel'] = (self.sim_skel if self.sim else self.camera.skels) if fresh else []
             if self.camera:
                 frame['fps'] = round(self.camera.fps, 1)
                 frame['camera'] = self.camera.used
+                frame['lag'] = round(self.camera.lag * 1000)
+                frame['delegate'] = self.camera.delegate
                 if self.camera.error:
                     frame['error'] = self.camera.error
             if actions or pts:
@@ -313,6 +348,7 @@ async def main():
     ap = argparse.ArgumentParser(prog='sparky.kbd')
     ap.add_argument('--sim', action='store_true', help='fingertips come from the socket, not the camera')
     ap.add_argument('--no-type', action='store_true', help='do not type anything (try the keyboard out)')
+    ap.add_argument('--peek', action='store_true', help='show each character for a moment as it is typed (not for secrets)')
     ap.add_argument('--json', action='store_true', help='print one result line when it ends')
     ap.add_argument('--camera', choices=['auto', 'rgb', 'ir'], default='auto',
                     help='auto: the colour camera, or the infrared one when the room is dark')
@@ -329,7 +365,7 @@ async def main():
     if problem:
         finish(args, {'result': 'error', 'reason': problem})
         return 1
-    kb = Keyboard(sim=args.sim, camera=args.camera, seconds=args.seconds, dwell=args.dwell, injector=injector)
+    kb = Keyboard(sim=args.sim, camera=args.camera, seconds=args.seconds, dwell=args.dwell, injector=injector, peek=args.peek)
     if os.path.exists(SOCKET):
         os.unlink(SOCKET)
     server = await asyncio.start_unix_server(kb.serve, SOCKET)

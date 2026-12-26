@@ -10,6 +10,7 @@ import St from 'gi://St';
 const AMBER = [255, 178, 84];
 const GREEN = [104, 232, 166];
 const WHITE = [255, 250, 240];
+const PAPER = [246, 240, 230];     // the letters: warm white, easy on the eye
 const mix = (a, b, f) => a.map((v, i) => Math.round(v + (b[i] - v) * f));
 
 export class KeyLabels {
@@ -18,9 +19,12 @@ export class KeyLabels {
         parent.addTopChrome(this.box);
         this._parent = parent;
         this.items = [];
-        this.status = new St.Label({style: 'font-size: 15px;', opacity: 0});
+        this.status = new St.Label({style: 'font-size: 14px; color: rgb(246, 240, 230);', opacity: 0});
         this.box.add_child(this.status);
         this._statusText = '';
+        this.peekLabel = new St.Label({style: 'font-size: 20px; font-weight: bold;', opacity: 0});
+        this.box.add_child(this.peekLabel);
+        this._peekChar = null;
     }
 
     // Called once the layout is known and whenever the widget is resized.
@@ -58,24 +62,51 @@ export class KeyLabels {
             if (text !== it.text) {
                 it.text = text;
                 it.label.text = text;
-                const size = Math.round(U * (text.length > 2 ? 0.27 : 0.40));
+                const size = Math.round(U * (text.length > 2 ? 0.25 : 0.36));
                 it.size = size;
                 it.tone = null;
             }
             // Colour changes in a few steps (it is a style string); brightness is a plain property, smooth.
             const focus = k.hot > 0.7 ? 2 : k.hot > 0.25 ? 1 : 0, latched = k.latched > 0.5 ? 1 : 0;
-            const tone = `${focus}${latched}`;
+            const popped = k.pop > 0.35 ? 1 : 0;
+            const tone = `${focus}${latched}${popped}`;
             if (tone !== it.tone) {
                 it.tone = tone;
-                const c = mix(mix(AMBER, WHITE, 0.45 + 0.25 * focus), GREEN, latched * 0.5);   // focus shows as a whiter letter
-                it.label.style = `font-size: ${it.size}px; color: rgb(${c[0]}, ${c[1]}, ${c[2]}); ` +
-                    'text-shadow: 0 0 3px rgba(5, 6, 9, 0.95), 0 1px 4px rgba(5, 6, 9, 0.8);';
+                // warm white; the key under the finger warms to amber; just pressed: green; shift or caps on: soft green
+                const c = popped ? mix(GREEN, WHITE, 0.4) : latched ? mix(PAPER, GREEN, 0.6) : mix(PAPER, AMBER, 0.55 * (focus / 2));
+                it.label.style = `font-size: ${it.size}px; font-weight: 500; color: rgb(${c[0]}, ${c[1]}, ${c[2]}); ` +
+                    'text-shadow: 0 1px 6px rgba(5, 6, 9, 0.55);';
+            }
+            // A pressed key's letter swells and settles: the confirmation that this one counted.
+            const sc = 1 + 0.45 * k.pop;
+            if (sc !== it.scale) {
+                it.scale = sc;
+                it.bin.set_pivot_point(0.5, 0.5);
+                it.bin.set_scale(sc, sc);
             }
             const op = Math.round(Math.max(0, Math.min(1, p)) * 255);        // letters are always fully opaque; only the fade in and out changes it
             if (Math.abs(op - it.opacity) >= 2) {
                 it.opacity = op;
                 it.bin.opacity = op;
             }
+        }
+        // With --peek, the last character stands in for the last dot for a moment.
+        const pk = view.peek, pa = view.peekA;
+        if (pk && pk !== this._peekChar) {
+            this._peekChar = pk;
+            this.peekLabel.text = pk === ' ' ? '_' : pk;
+            const [pw] = this.peekLabel.get_preferred_width(-1);
+            this._pw = pw;
+        }
+        const cnt = Math.min(view.typed, 30);
+        const popOp = Math.round(Math.max(0, Math.min(1, pa * p)) * 255);
+        if (popOp !== this.peekLabel.opacity)
+            this.peekLabel.opacity = popOp;
+        if (pa > 0.01 && cnt > 0) {
+            const x = this.w / 2 + (cnt - 1) / 2 * 0.34 * U;
+            this.peekLabel.set_position(Math.round(x - (this._pw ?? 12) / 2), Math.round(this.top * 0.5 - 15));
+            this.peekLabel.style = 'font-size: 20px; font-weight: bold; color: rgb(255, 250, 240); ' +
+                'text-shadow: 0 0 3px rgba(5, 6, 9, 0.95);';
         }
         const msg = view.statusText();
         if (msg !== this._statusText) {
@@ -89,8 +120,9 @@ export class KeyLabels {
         if (this._size !== this.status.text) {
             this._size = this.status.text;
             const [w] = this.status.get_preferred_width(-1);
-            const y = this.top * 0.5 + (view.typed === 0 ? 0 : U * 0.55);
-            this.status.set_position(Math.round(this.w / 2 - w / 2), Math.round(y - 10));
+            // alone in the strip it is centred; beside a full row of dots it sits to their right
+            const x = view.typed === 0 ? this.w / 2 - w / 2 : this.w / 2 + 15.5 * 0.34 * U + 14;
+            this.status.set_position(Math.round(x), Math.round(this.top * 0.5 - 10));
         }
     }
 

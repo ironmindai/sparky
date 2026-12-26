@@ -6,6 +6,7 @@ import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -588,7 +589,17 @@ class KeyboardOverlay {
         this._view = new KeyboardView();
         this._area = new St.DrawingArea({reactive: false, visible: false});         // the Cairo drawing: the fallback
         this._gpuActor = new St.Widget({reactive: false, visible: false});          // the shader: keys, sparks, fingertips
-        for (const a of [this._area, this._gpuActor])
+        // Frosted glass behind everything: what is under the keys turns into a soft haze, so the letters read
+        // without a plate and the keyboard stops fighting with whatever is on screen.
+        this._glass = new St.Widget({reactive: false, visible: false,
+            style: 'border-radius: 26px; background-color: rgba(14, 16, 22, 0.34); ' +
+                'border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: 0 14px 44px rgba(0, 0, 0, 0.38);'});
+        try {
+            this._glass.add_effect(new Shell.BlurEffect({mode: Shell.BlurMode.BACKGROUND, radius: 36, brightness: 0.8}));
+        } catch (e) {
+            console.error(`Sparky keyboard: no blur (${e})`);
+        }
+        for (const a of [this._glass, this._area, this._gpuActor])
             Main.layoutManager.addTopChrome(a);
         this._labels = new KeyLabels(Main.layoutManager);                            // the letters: native shell text, on top
         this._area.connect('repaint', () => this._repaint());
@@ -679,8 +690,12 @@ class KeyboardOverlay {
         for (const a of [this._area, this._gpuActor])
             a.set(geom);
         this._geom = geom;
+        const pad = 10;
+        this._glass.set({x: geom.x - pad, y: geom.y - pad, width: geom.width + 2 * pad, height: geom.height + 2 * pad});
         this._view.presence = 0;
         this._view.setPresence(1);
+        this._glass.opacity = 0;
+        this._glass.show();
         if (this._active === 'gpu') {
             this._labels.layout(this._view, geom.x, geom.y, w, h);
             this._gpuActor.show();
@@ -696,11 +711,19 @@ class KeyboardOverlay {
                 this._view.update((now - this._last) / 1e6);
                 this._last = now;
                 if (!this._view.visible && !this._conn) {
-                    for (const a of [this._area, this._gpuActor])
+                    for (const a of [this._area, this._gpuActor, this._glass])
                         a.hide();
                     this._labels.hide();
                     this._loop = null;
                     return GLib.SOURCE_REMOVE;
+                }
+                const gop = Math.round(Math.max(0, Math.min(1, this._view.presence)) * 255);
+                if (gop !== this._glass.opacity) {
+                    this._glass.opacity = gop;
+                    // It rises into place as it appears and sinks as it goes.
+                    const ty = Math.round((1 - this._view.presence) * 22);
+                    for (const a of [this._glass, this._gpuActor, this._labels.box])
+                        a.translation_y = ty;
                 }
                 if (this._active === 'gpu') {
                     // 60 a second while something moves; 30 when the keyboard is just sitting there shimmering.
@@ -762,7 +785,7 @@ class KeyboardOverlay {
         this._monitor.cancel();
         this._conn?.close(null);
         this._labels.destroy();
-        for (const a of [this._area, this._gpuActor]) {
+        for (const a of [this._glass, this._area, this._gpuActor]) {
             Main.layoutManager.removeChrome(a);
             a.destroy();
         }

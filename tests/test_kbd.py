@@ -189,6 +189,31 @@ class Modifiers(unittest.TestCase):
         self.assertEqual(frame['typed'], 1)
 
 
+class Peek(unittest.TestCase):
+    def test_the_overlay_hears_a_character_only_when_asked_and_only_briefly(self):
+        quiet = Keyboard(sim=True)
+        quiet.act(Action('type', 'q'))
+        self.assertIsNone(quiet.peeking(quiet.peeked[1] + 0.1))
+        peeking = Keyboard(sim=True, peek=True)
+        peeking.act(Action('type', 'q'))
+        at = peeking.peeked[1]
+        self.assertEqual(peeking.peeking(at + 0.3), 'q')
+        self.assertIsNone(peeking.peeking(at + 1.2))
+
+
+class Report(unittest.TestCase):
+    """The sentence the brain gets back: how it ended, never what was typed."""
+
+    def test_the_wording(self):
+        from sparky.daemon import Sparky
+        r = Sparky.kbd_result
+        self.assertEqual(r(b'{"result": "done", "characters": 14, "enter": true}\n'), (True, 'done: 14 characters typed, Enter pressed'))
+        self.assertEqual(r(b'{"result": "done", "characters": 3, "enter": false}'), (True, 'done: 3 characters typed, Enter not pressed'))
+        self.assertFalse(r(b'{"result": "cancel", "characters": 2, "enter": false}')[0])
+        self.assertIn('timed out', r(b'{"result": "timeout", "characters": 0, "enter": false}')[1])
+        self.assertIn('failed', r(b'')[1])
+
+
 class Camera(unittest.TestCase):
     def test_the_picture_is_mirrored(self):
         left_of_picture = to_keyboard(0.2, 0.4)
