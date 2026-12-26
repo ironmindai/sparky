@@ -7,6 +7,7 @@
 | `sparky/` | The assistant: `daemon.py` (rules, socket), `ears.py`, `voice.py`, `brain.py`, `history.py`, `wake*.py` and `train_session.py` (detectors and training), `persona.md`, `systemd/` templates, `aec.conf` |
 | `desk/`, `bin/desk`, `extension/desk@iron-mind.ai/`, `skill/desk/` | The desktop-control toolkit |
 | `extension/sparky@iron-mind.ai/` | The shell extension: `extension.js`, `face.js` (Cairo orb), `face-gpu.js` (shader orb) |
+| `sparky/kbd.py`, `kbdlayout.py`, `desk/inject.py`, `extension/…/keyboard.js` | The virtual keyboard (see [architecture](architecture.md#the-virtual-keyboard)); runs in `.venv-kbd` |
 | `bin/sparky` | The command-line client (system Python, no dependencies) |
 | `tools/` | `face-lab.js` (orb test window), `face-bench*.js` (frame cost), `render-images.js` (README images), `gen-config-docs.py`, `make-sounds.py` |
 | `tests/` | Unit tests that need no audio hardware or desktop |
@@ -18,6 +19,8 @@
 python3 -m unittest discover -s tests          # unit tests
 python3 tools/gen-config-docs.py                # after changing DEFAULTS in sparky/daemon.py
 gjs -m tools/face-lab.js speaking               # the orb in a window (keys 1-7 change state, p pulses)
+gjs -m tools/kbd-lab.js [--sim]                 # the keyboard in a window; start `.venv-kbd/bin/python -m sparky.kbd [--sim] --no-type` first
+python3 tools/kbd-scenario.py > k.jsonl && gjs -m tools/kbd-render.js k.jsonl out/   # a scripted session as PNGs
 gjs -m tools/face-bench.js                      # real painted cost per frame
 gjs -m tools/render-images.js docs/images        # re-render the orb images used in the README
 journalctl --user -u sparky -f                  # the daemon

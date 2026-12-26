@@ -18,3 +18,4 @@ wake-models/
 .vscode/
 *.swp
 .DS_Store
+.venv-kbd/

@@ -146,3 +146,14 @@
 
 # A background job still running after this many minutes is killed and reported as failed.
 # job_timeout_minutes = 60
+
+# The virtual keyboard (`sparky keyboard`): hand-tracked and typed by holding a fingertip on a 
+# key. Seconds to hold a fingertip on a key to press it.
+# keyboard_dwell = 0.7
+
+# Which camera tracks the hand: auto (the colour one, or the infrared one when the room is dark), 
+# rgb or ir.
+# keyboard_camera = "auto"
+
+# It gives up after this many seconds, however far you got.
+# keyboard_seconds = 100

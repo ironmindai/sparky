@@ -26,6 +26,7 @@ reads from it or sends it commands over a Unix socket.
 | Echo canceller | `sparky/aec.conf`, `sparky-aec.service` | A standalone PipeWire client hosting the WebRTC echo canceller; exposes the source `sparky_mic` with everything the computer plays subtracted. |
 | History | `sparky/history.py` | Distils every Claude Code session into a small searchable JSON archive. |
 | Face | `extension/sparky@iron-mind.ai/` | Shell extension: top-bar state and menu, the orb (`face.js` drawing, `face-gpu.js` shader), the training panel. |
+| Virtual keyboard | `sparky/kbd.py`, `kbdlayout.py`, `desk/inject.py`, `extension/…/keyboard.js` | See [The virtual keyboard](#the-virtual-keyboard). |
 | Desktop control | `desk/`, `extension/desk@iron-mind.ai/`, `skill/desk/` | See [desk.md](desk.md). |
 
 ## The socket protocol
@@ -34,7 +35,7 @@ One JSON object per line, both ways, at `$XDG_RUNTIME_DIR/sparky.sock`. A client
 event and a replay of recent events. `sparky/daemon.py` (`Sparky.client`) is the reference.
 
 Commands: `ask`, `say`, `stop`, `reset`, `set`, `hear` (test: act as if this was said), `face`,
-`train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), the job commands behind `sparky job`, `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
+`train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), the job commands behind `sparky job`, `keyboard` (the virtual keyboard: answers with a `note` when it ends), `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
 Events: `status`, `state` (idle, hearing, attentive, thinking, speaking, quiet), `heard`, `delta`, `tool`,
 `reply`, `reset`, `quiet` (`on`, `until`, `reason`), `jobs` (the job list, on every change), `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
 second, only to clients that subscribed).
@@ -99,6 +100,44 @@ Things learned while making it fast, which apply to any shell extension that ani
 - One actor per point costs a draw call each (70% CPU for 520 at 60 fps); one shader does the same in one call.
 - GNOME 50's `addTopChrome` accepts only `trackFullscreen` and `affectsStruts`; a GObject subclass cannot be
   registered twice in one shell session, so reloads need a new class name or a logout.
+
+## The virtual keyboard
+
+For secrets: when something needs a password, the brain runs `sparky keyboard` instead of asking for it aloud.
+A hand-tracked keyboard appears over whatever is on screen (drawn in the orb's style); you hold a fingertip on a key
+for 0.7 seconds (`keyboard_dwell`) and the ring of sparks around it fills up; at the end the key is pressed.
+
+```
+ camera ─► MediaPipe hands ─► index fingertip ─► dwell engine ─► desk.inject ─► the focused window
+ (colour, or infrared             (kbdlayout.py)       │            (pipe, never
+  when the room is dark)                               ▼             a file or a log)
+                                            overlay frames: fingertips, key in focus, progress,
+                                            how many characters (never which)
+```
+
+- **A process of its own** (`python -m sparky.kbd` in `.venv-kbd`, started by the daemon for each request): it owns the
+  camera only while the keyboard is up, and a tracker crash cannot take the listening down. `sparky/kbdlayout.py` is
+  the part with no camera in it: the layout, the dwell timer, one-shot Shift and Caps, smoothing, two hands. It is
+  unit-tested (`tests/test_kbd.py`).
+- **The brain never learns the secret.** Keystrokes go from the tracker down a pipe to `desk/inject.py` (Mutter
+  RemoteDesktop) and straight into the focused window. The overlay socket carries a count of characters, not which;
+  the only thing `sparky keyboard` prints is how it ended, for example `done: 14 characters typed, Enter pressed`.
+  Background workers may not run it, and the brain's instructions forbid reading the field back.
+- **Hang-ups end it.** Saying "stop", a reset, or the command being killed ends the keyboard at once.
+- **Cameras.** The built-in webcam lowers its frame rate in dim light (hand tracking needs a steady one), so the
+  tracker turns that off with `v4l2-ctl` while it runs and restores it. If the colour picture is too dark it moves to
+  the infrared camera (grey, 15 pictures a second, sees in the dark). Hands only count when the index finger is
+  extended, which removes most false fingertips.
+- **Overlay.** Drawn like the orb, on the graphics chip: `keyboard-gpu.js` is one fragment shader (the outline of the key in
+  focus filling toward the press, the fingertip, ripples, the detected hands as a skeleton); `keyboard-labels.js` puts one
+  native shell text label on each key. Nothing is drawn while idle but the letters. `keyboard.js` holds the eased state
+  and a Cairo drawing that is used only if the shader cannot be built (and by `tools/kbd-lab.js` and `tools/kbd-render.js`).
+  The shell shows it whenever `$XDG_RUNTIME_DIR/sparky-kbd.sock` exists. It is not clickable, so it never takes the focus
+  from the field.
+- **Staying on a key types it again** after another dwell (hold on `r` for `rrr`); backspace and the arrows repeat
+  faster. Shift, Caps, Enter, Done and Cancel do not repeat, so they need the finger to leave first.
+- **Hands.** Every detected hand is drawn as a skeleton, pointing or not, so you can see what the tracker sees; only a hand
+  with its index finger out becomes a pointer.
 
 ## Design findings worth keeping
 

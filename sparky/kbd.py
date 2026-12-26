@@ -1,0 +1,353 @@
+"""The virtual keyboard: a hand-tracked, dwell-to-press on-screen keyboard for when there is no
+keyboard or mouse to reach for, and for secrets that must not be spoken or shown to the assistant.
+
+    .venv-kbd/bin/python -m sparky.kbd [--json] [--sim] [--no-type] [--seconds N]
+
+It is its own process, away from the voice daemon: it owns the camera for as long as the keyboard is
+up, and a crash in the hand tracker cannot take the listening down. It serves the overlay (the shell
+extension, or tools/kbd-lab.js) on $XDG_RUNTIME_DIR/sparky-kbd.sock, one JSON object per line:
+
+    -> {"type": "layout", ...}                  once, on connect: the keys and their boxes
+    -> {"type": "frame", "tips": [...], ...}    about 30 a second: fingertips, the key in focus, the dwell progress
+    -> {"type": "end", "reason": "done|cancel|timeout"}
+    <- {"tips": [[x, y]]}                       --sim only: fingertips in keyboard units, instead of the camera
+
+Keys are typed into the focused window by `desk.inject` (a relay on a pipe), straight from here. What was typed
+is never in the socket protocol, the logs or the result: the overlay is told how many characters there are, not
+which, and with --json the only thing printed is one line such as {"result": "done", "characters": 14, "enter": true}.
+That line is all the assistant ever learns.
+"""
+import argparse
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+from sparky.kbdlayout import Engine, index_extended, to_keyboard, to_keyboard_free
+
+SOCKET = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-kbd.sock')
+MODEL = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'),
+                     'sparky', 'models', 'hand_landmarker.task')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TICK = 1 / 30
+IDLE = 45               # seconds with no hand and no press before it gives up
+STALE = 0.15            # a camera reading older than this no longer counts as a hand
+
+
+RGB = {'device': '/dev/video0', 'options': {'video_size': '640x480', 'input_format': 'mjpeg', 'framerate': '30'}}
+IR = {'device': '/dev/video2', 'options': {'video_size': '640x360', 'framerate': '30'}}     # a grey infrared camera
+DARK = 22               # mean brightness (0..255) of the colour picture under which the infrared camera is used
+
+
+def v4l2_set(device, control, value):
+    """Best effort: webcams that lower their frame rate in dim light (hand tracking needs a steady one)."""
+    try:
+        got = subprocess.run(['v4l2-ctl', '-d', device, '--get-ctrl', control], capture_output=True, text=True, timeout=3)
+        old = got.stdout.split(':')[-1].strip() if got.returncode == 0 else None
+        subprocess.run(['v4l2-ctl', '-d', device, '-c', f'{control}={value}'], capture_output=True, timeout=3)
+        return old
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class Camera(threading.Thread):
+    """Reads the webcam and keeps the latest index-fingertip positions (keyboard units).
+
+    `source` is rgb, ir or auto: auto starts with the colour camera and moves to the infrared one if the
+    room is too dark for it to see a hand (the infrared camera sees in the dark, at 15 pictures a second)."""
+
+    def __init__(self, source='auto'):
+        super().__init__(daemon=True)
+        self.source = source
+        self.used = None
+        self.delegate = None
+        self.points, self.skels, self.stamp, self.fps, self.error = [], [], 0.0, 0.0, None
+        self.stop = threading.Event()
+
+    def run(self):
+        try:
+            self.track()
+        except Exception as e:      # the overlay shows "no camera"; nothing else is at stake
+            self.error = f'{type(e).__name__}: {e}'
+            print(f'sparky-kbd: camera: {self.error}', file=sys.stderr, flush=True)
+
+    def track(self):
+        import av
+        import mediapipe as mp
+        from mediapipe.tasks import python as mpt
+        from mediapipe.tasks.python import vision
+
+        def landmarker():
+            """On the graphics chip when it will (about four times quicker and far lighter on the processor), else on the CPU."""
+            def make(delegate):
+                return vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+                    base_options=mpt.BaseOptions(model_asset_path=MODEL, delegate=delegate),
+                    running_mode=vision.RunningMode.VIDEO, num_hands=2,
+                    min_hand_detection_confidence=0.6, min_hand_presence_confidence=0.6,
+                    min_tracking_confidence=0.5))
+            if not os.environ.get('SPARKY_KBD_CPU'):
+                try:
+                    lm = make(mpt.BaseOptions.Delegate.GPU)
+                    self.delegate = 'gpu'
+                    return lm
+                except Exception as e:
+                    print(f'sparky-kbd: no GPU for hand tracking ({type(e).__name__}); using the CPU', file=sys.stderr, flush=True)
+            self.delegate = 'cpu'
+            return make(mpt.BaseOptions.Delegate.CPU)
+
+        kind = 'ir' if self.source == 'ir' else 'rgb'
+        while not self.stop.is_set():
+            cfg = IR if kind == 'ir' else RGB
+            old = v4l2_set(cfg['device'], 'exposure_dynamic_framerate', 0) if kind == 'rgb' else None
+            cam = av.open(cfg['device'], format='v4l2', options=cfg['options'])
+            lm = landmarker()
+            self.used = kind
+            n, t0, last_ms, dark, seen = 0, time.monotonic(), 0, [], 0.0
+            switch = False
+            try:
+                for frame in cam.decode(video=0):
+                    if self.stop.is_set():
+                        break
+                    rgb = frame.to_ndarray(format='rgb24')
+                    if kind == 'rgb' and self.source == 'auto' and n < 12:
+                        dark.append(rgb.mean())
+                        if n == 11 and sum(dark[4:]) / len(dark[4:]) < DARK:
+                            switch = True
+                            break
+                    # With no hand in view the palm search is the expensive part: look every third picture
+                    # until one appears, then track every picture.
+                    idle = time.monotonic() - seen > 0.8
+                    n += 1
+                    if idle and n % 3:
+                        continue
+                    ms = max(int(time.monotonic() * 1000), last_ms + 1)
+                    last_ms = ms
+                    res = lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ms)
+                    pts = []
+                    # Every detected hand, pointing or not, goes to the overlay as a skeleton: it shows what the
+                    # tracker sees, which is how you know why a key is not reacting.
+                    skels = [[round(v, 3) for q in hand for v in to_keyboard_free(q.x, q.y)] for hand in res.hand_landmarks]
+                    for hand in res.hand_landmarks:
+                        if not index_extended([(q.x, q.y) for q in hand]):
+                            continue                # a fist or an edge-on hand: nobody is pointing
+                        tip = hand[8]               # the tip of the index finger
+                        p = to_keyboard(tip.x, tip.y)
+                        if p:
+                            pts.append(p)
+                    self.points, self.skels, self.stamp = pts, skels, time.monotonic()
+                    if res.hand_landmarks:
+                        seen = self.stamp
+                    if n % 30 == 0:
+                        now = time.monotonic()
+                        self.fps, t0 = 30 / (now - t0), now
+            finally:
+                cam.close()
+                if old is not None:
+                    v4l2_set(cfg['device'], 'exposure_dynamic_framerate', old)
+            if not switch:
+                break
+            kind = 'ir'
+            print('sparky-kbd: the room is dark, using the infrared camera', file=sys.stderr, flush=True)
+
+
+class Injector:
+    """The relay that types for us (desk/inject.py, on the system Python). Keys go down a pipe, one per line."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(['/usr/bin/python3', '-m', 'desk.inject'], cwd=ROOT, text=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ready = threading.Event()
+        threading.Thread(target=lambda: (self.proc.stdout.readline(), ready.set()), daemon=True).start()
+        if not ready.wait(5) or self.proc.poll() is not None:
+            self.close()
+            raise RuntimeError('cannot type: no keyboard session with the desktop')
+
+    def send(self, kind, value):
+        try:
+            self.proc.stdin.write(f'{kind}{value}\n')
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            raise RuntimeError('cannot type: the keyboard relay stopped')
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
+            self.proc.wait(2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def preflight(sim, camera):
+    """Why it cannot run, in words for the person, or None."""
+    if sim:
+        return None
+    if not os.path.isfile(MODEL):
+        return 'the hand tracking model is missing: run ./install.sh'
+    try:
+        import av          # noqa: F401
+        import mediapipe   # noqa: F401
+    except ImportError:
+        return 'the hand tracking packages are missing: run ./install.sh'
+    dev = IR['device'] if camera == 'ir' else RGB['device']
+    if not os.path.exists(dev):
+        return f'no camera at {dev}'
+    if not os.access(dev, os.R_OK):
+        return f'no permission to read the camera {dev}'
+    return None
+
+
+class Keyboard:
+    def __init__(self, sim=False, camera='auto', seconds=100, dwell=0.7, injector=None):
+        self.engine = Engine(dwell=dwell)
+        self.sim = sim
+        self.camera = None if sim else Camera(camera)
+        self.sim_points, self.sim_skel, self.sim_stamp = [], [], 0.0
+        self.clients = set()
+        self.seconds = seconds
+        self.reason = None
+        self.last_activity = time.monotonic()
+        self.injector = injector
+        self.enters = 0
+        self.failure = None
+
+    async def serve(self, reader, writer):
+        self.clients.add(writer)
+        try:
+            writer.write((json.dumps(self.engine.header()) + '\n').encode())
+            while line := await reader.readline():
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if self.sim and 'tips' in msg:
+                    self.sim_points = [tuple(p) for p in msg['tips']]
+                    self.sim_skel = msg.get('skel', [])
+                    self.sim_stamp = time.monotonic()
+                elif msg.get('cmd') == 'cancel':
+                    self.reason = 'cancel'
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            self.clients.discard(writer)
+            writer.close()
+
+    def broadcast(self, obj):
+        data = (json.dumps(obj) + '\n').encode()
+        for w in list(self.clients):
+            try:
+                w.write(data)
+            except (ConnectionError, RuntimeError):
+                self.clients.discard(w)
+
+    def points(self, now):
+        if self.sim:
+            return self.sim_points if now - self.sim_stamp < STALE else []
+        cam = self.camera
+        return cam.points if now - cam.stamp < STALE else []
+
+    def act(self, a):
+        """What a press does: type it (down the pipe to the relay), or end the session."""
+        if a.kind in ('done', 'cancel'):
+            self.reason = a.kind
+            return
+        if a.kind == 'key' and a.value == 'enter':
+            self.enters += 1
+        if self.injector:
+            try:
+                self.injector.send('T' if a.kind == 'type' else 'K', a.value)
+            except RuntimeError as e:
+                self.failure, self.reason = str(e), 'error'
+
+    def summary(self):
+        r = {'result': self.reason, 'characters': self.engine.typed, 'enter': self.enters > 0}
+        if self.failure:
+            r['reason'] = self.failure
+        return r
+
+    async def run(self):
+        if self.camera:
+            self.camera.start()
+        t_start = time.monotonic()
+        while self.reason is None:
+            await asyncio.sleep(TICK)
+            now = time.monotonic()
+            pts = self.points(now)
+            frame, actions = self.engine.update(pts, now)
+            frame['hands'] = len(pts)
+            fresh = self.sim and now - self.sim_stamp < STALE or self.camera and now - self.camera.stamp < STALE
+            frame['skel'] = (self.sim_skel if self.sim else self.camera.skels) if fresh else []
+            if self.camera:
+                frame['fps'] = round(self.camera.fps, 1)
+                frame['camera'] = self.camera.used
+                if self.camera.error:
+                    frame['error'] = self.camera.error
+            if actions or pts:
+                self.last_activity = now
+            for a in actions:
+                self.act(a)
+            self.broadcast(frame)
+            if now - self.last_activity > IDLE or now - t_start > self.seconds:
+                self.reason = 'timeout'
+        self.broadcast({'type': 'end', 'reason': self.reason})
+        if self.camera:
+            self.camera.stop.set()
+        if self.injector:
+            self.injector.close()
+        await asyncio.sleep(0.3)        # let the overlay read the last line
+        return self.reason
+
+
+def finish(args, result):
+    print(f"sparky-kbd: {result.get('result')}, {result.get('characters', 0)} characters", file=sys.stderr)
+    if args.json:
+        print(json.dumps(result), flush=True)
+
+
+async def main():
+    ap = argparse.ArgumentParser(prog='sparky.kbd')
+    ap.add_argument('--sim', action='store_true', help='fingertips come from the socket, not the camera')
+    ap.add_argument('--no-type', action='store_true', help='do not type anything (try the keyboard out)')
+    ap.add_argument('--json', action='store_true', help='print one result line when it ends')
+    ap.add_argument('--camera', choices=['auto', 'rgb', 'ir'], default='auto',
+                    help='auto: the colour camera, or the infrared one when the room is dark')
+    ap.add_argument('--seconds', type=float, default=100, help='give up after this long')
+    ap.add_argument('--dwell', type=float, default=0.7, help='seconds to hold a fingertip on a key')
+    args = ap.parse_args()
+    problem = preflight(args.sim, args.camera)
+    injector = None
+    if not problem and not args.no_type:
+        try:
+            injector = Injector()
+        except (RuntimeError, OSError) as e:
+            problem = str(e)
+    if problem:
+        finish(args, {'result': 'error', 'reason': problem})
+        return 1
+    kb = Keyboard(sim=args.sim, camera=args.camera, seconds=args.seconds, dwell=args.dwell, injector=injector)
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+    server = await asyncio.start_unix_server(kb.serve, SOCKET)
+    os.chmod(SOCKET, 0o600)
+    try:
+        await kb.run()
+    finally:
+        server.close()
+        if os.path.exists(SOCKET):
+            os.unlink(SOCKET)
+        if injector:
+            injector.close()
+    finish(args, kb.summary())
+    return 0 if kb.reason in ('done', 'cancel') else 1
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(asyncio.run(main()))
+    except KeyboardInterrupt:
+        pass

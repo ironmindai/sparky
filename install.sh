@@ -177,6 +177,23 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------------
+# The virtual keyboard (`sparky keyboard`) has its own environment: hand tracking brings a lot of packages.
+say "Virtual keyboard (hand tracking, $HERE/.venv-kbd)"
+KBD=$HERE/.venv-kbd
+if [ ! -x "$KBD/bin/python" ]; then
+    if have uv; then run uv venv --python 3.12 "$KBD"; else run "$VENV/bin/python" -m venv "$KBD"; fi
+fi
+if have uv; then
+    run uv pip install --python "$KBD/bin/python" mediapipe av
+else
+    run "$KBD/bin/python" -m pip install --upgrade mediapipe av
+fi
+run mkdir -p "$DATA/models"
+[ -s "$DATA/models/hand_landmarker.task" ] || run curl -fL --progress-bar -o "$DATA/models/hand_landmarker.task" \
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+have v4l2-ctl || warn "v4l-utils is not installed: the keyboard cannot stop a webcam lowering its frame rate in dim light (sudo apt-get install v4l-utils)"
+
+# ---------------------------------------------------------------------------------------------------
 say "Models (stored in $DATA)"
 run mkdir -p "$DATA/voices" "$CONF"
 if [ ! -f "$DATA/voices/en_GB-alan-medium.onnx" ]; then

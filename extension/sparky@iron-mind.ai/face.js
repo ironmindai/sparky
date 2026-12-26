@@ -32,7 +32,7 @@ const KEYS = Object.keys(LOOK.idle);
 export const BINS = 6;
 const HALO = [[2.6, 0.085]];      // [radius multiple, opacity] of the soft rings around near points
 
-function sprite(color, size = 128) {
+export function sprite(color, size = 128) {
     // A soft round light, drawn once at the given size.
     const s = new Cairo.ImageSurface(Cairo.Format.ARGB32, size, size);
     const g = new Cairo.Context(s);

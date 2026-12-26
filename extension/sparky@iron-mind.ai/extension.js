@@ -16,6 +16,9 @@ import Cairo from 'cairo';
 
 import {Orb} from './face.js';
 import {GpuOrb} from './face-gpu.js';
+import {BAND, KeyboardView} from './keyboard.js';
+import {GpuKeyboard} from './keyboard-gpu.js';
+import {KeyLabels} from './keyboard-labels.js';
 
 const LOOK = {
     offline: ['dialog-warning-symbolic', 'Sparky offline'],
@@ -576,6 +579,196 @@ class FaceController {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The virtual keyboard: shown while sparky.kbd is running (its socket exists), drawn from the frames it
+// streams. Nothing here is clickable and nothing here knows what a key types.
+// ---------------------------------------------------------------------------
+class KeyboardOverlay {
+    constructor() {
+        this._view = new KeyboardView();
+        this._area = new St.DrawingArea({reactive: false, visible: false});         // the Cairo drawing: the fallback
+        this._gpuActor = new St.Widget({reactive: false, visible: false});          // the shader: keys, sparks, fingertips
+        for (const a of [this._area, this._gpuActor])
+            Main.layoutManager.addTopChrome(a);
+        this._labels = new KeyLabels(Main.layoutManager);                            // the letters: native shell text, on top
+        this._area.connect('repaint', () => this._repaint());
+        this._gpu = null;
+        this._active = 'cairo';
+        try {
+            this._gpu = new GpuKeyboard(this._view);
+            this._gpu.attach(this._gpuActor);
+        } catch (e) {
+            console.error(`Sparky keyboard: the shader is unavailable (${e}); using the Cairo drawing`);
+            this._gpu = null;
+        }
+        this._cancellable = new Gio.Cancellable();
+        this._conn = null;
+        this._loop = null;
+        this._last = 0;
+        this._connecting = false;
+        const dir = GLib.get_user_runtime_dir();
+        this._path = GLib.build_filenamev([dir, 'sparky-kbd.sock']);
+        this._monitor = Gio.File.new_for_path(dir).monitor_directory(Gio.FileMonitorFlags.NONE, null);
+        this._monitorId = this._monitor.connect('changed', (_m, file, _o, event) => {
+            if (file.get_basename() === 'sparky-kbd.sock' && event === Gio.FileMonitorEvent.CREATED)
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => { this._connect(); return GLib.SOURCE_REMOVE; });
+        });
+        if (GLib.file_test(this._path, GLib.FileTest.EXISTS))
+            this._connect();
+    }
+
+    _connect() {
+        if (this._conn || this._connecting)
+            return;
+        this._connecting = true;
+        new Gio.SocketClient().connect_async(Gio.UnixSocketAddress.new(this._path), this._cancellable, (c, res) => {
+            this._connecting = false;
+            try {
+                this._conn = c.connect_finish(res);
+            } catch (e) {
+                return;
+            }
+            this._view = new KeyboardView({color: this._view.color});
+            if (this._gpu)
+                this._gpu.view = this._view;
+            this._read(new Gio.DataInputStream({base_stream: this._conn.get_input_stream()}));
+        });
+    }
+
+    _read(input) {
+        input.read_line_async(GLib.PRIORITY_DEFAULT, this._cancellable, (stream, res) => {
+            let line;
+            try {
+                [line] = stream.read_line_finish_utf8(res);
+            } catch (e) {
+                return;
+            }
+            if (line === null) {
+                this._close();
+                return;
+            }
+            try {
+                const m = JSON.parse(line);
+                if (m.type === 'layout') {
+                    this._view.setLayout(m);
+                    this._show();
+                } else if (m.type === 'frame') {
+                    this._view.setFrame(m);
+                } else if (m.type === 'end') {
+                    this._view.end();
+                }
+            } catch (e) {
+                console.error(`Sparky keyboard: ${e}`);
+            }
+            this._read(input);
+        });
+    }
+
+    _close() {
+        this._conn?.close(null);
+        this._conn = null;
+        this._view.end();
+    }
+
+    _show() {
+        const m = Main.layoutManager.primaryMonitor;
+        const w = Math.round(Math.min(m.width * 0.88, 1600)), h = Math.round(w / this._view.aspect * (1 + BAND));
+        const geom = {x: Math.round(m.x + (m.width - w) / 2), y: Math.round(m.y + m.height - h - 28), width: w, height: h};
+        this._w = w; this._h = h;
+        this._active = this._gpu && !this._broken ? 'gpu' : 'cairo';
+        for (const a of [this._area, this._gpuActor])
+            a.set(geom);
+        this._geom = geom;
+        this._view.presence = 0;
+        this._view.setPresence(1);
+        if (this._active === 'gpu') {
+            this._labels.layout(this._view, geom.x, geom.y, w, h);
+            this._gpuActor.show();
+            this._labels.show();
+            this._area.hide();
+        } else {
+            this._area.show();
+        }
+        if (!this._loop) {
+            this._last = GLib.get_monotonic_time();
+            this._loop = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._active === 'gpu' ? 16 : 33, () => {
+                const now = GLib.get_monotonic_time();
+                this._view.update((now - this._last) / 1e6);
+                this._last = now;
+                if (!this._view.visible && !this._conn) {
+                    for (const a of [this._area, this._gpuActor])
+                        a.hide();
+                    this._labels.hide();
+                    this._loop = null;
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (this._active === 'gpu') {
+                    // 60 a second while something moves; 30 when the keyboard is just sitting there shimmering.
+                    const calm = this._view.tips.length === 0 && this._view.ripples.length === 0;
+                    if (calm && (this._tick = !this._tick))
+                        return GLib.SOURCE_CONTINUE;
+                    try {
+                        this._gpu.update(this._w, this._h);
+                        this._gpuActor.queue_redraw();
+                        this._labels.update(this._view);
+                    } catch (e) {
+                        console.error(`Sparky keyboard: shader update failed (${e}); using the Cairo drawing`);
+                        this._broken = true;
+                        this._gpuActor.hide();
+                        this._labels.hide();
+                        this._active = 'cairo';
+                        this._area.show();
+                    }
+                } else {
+                    this._area.queue_repaint();
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+    }
+
+    _repaint() {
+        const cr = this._area.get_context();
+        try {
+            const [sw, sh] = this._area.get_surface_size();
+            const lw = this._area.width || sw, ds = sw / lw;
+            if (!this._off || this._offW !== sw || this._offH !== sh) {
+                this._offCr?.$dispose();
+                this._off = new Cairo.ImageSurface(Cairo.Format.ARGB32, sw, sh);
+                this._off.setDeviceScale(ds, ds);
+                this._offCr = new Cairo.Context(this._off);
+                this._offW = sw; this._offH = sh;
+            }
+            const o = this._offCr;
+            o.setOperator(Cairo.Operator.CLEAR);
+            o.paint();
+            o.setOperator(Cairo.Operator.OVER);
+            this._view.draw(o, lw, sh / ds, ds);
+            cr.setOperator(Cairo.Operator.SOURCE);
+            cr.setSourceSurface(this._off, 0, 0);
+            cr.paint();
+        } catch (e) {
+            console.error(`Sparky keyboard: ${e}\n${e.stack}`);
+        }
+        cr.$dispose();
+    }
+
+    destroy() {
+        this._gpu?.detach();
+        this._cancellable.cancel();
+        if (this._loop)
+            GLib.source_remove(this._loop);
+        this._monitor.disconnect(this._monitorId);
+        this._monitor.cancel();
+        this._conn?.close(null);
+        this._labels.destroy();
+        for (const a of [this._area, this._gpuActor]) {
+            Main.layoutManager.removeChrome(a);
+            a.destroy();
+        }
+    }
+}
+
 export default class SparkyExtension extends Extension {
     enable() {
         this._cancellable = new Gio.Cancellable();
@@ -599,11 +792,14 @@ export default class SparkyExtension extends Extension {
         this._buildTrainPanel();
         this._face = new FaceOverlay();     // a shader by default; `face_renderer = cairo` in Sparky's config forces the fallback
         this._faceCtl = new FaceController(this._face);
+        this._keyboard = new KeyboardOverlay();
 
         this._connect();
     }
 
     disable() {
+        this._keyboard?.destroy();
+        this._keyboard = null;
         this._faceCtl?.destroy();
         this._faceCtl = null;
         this._face?.destroy();

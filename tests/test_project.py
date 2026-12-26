@@ -43,7 +43,7 @@ class NothingPersonal(unittest.TestCase):
     def test_no_personal_strings(self):
         bad = []
         for base, dirs, files in os.walk(ROOT):
-            dirs[:] = [d for d in dirs if d not in ('.git', '.venv', '__pycache__', 'node_modules')]
+            dirs[:] = [d for d in dirs if d not in ('.git', '.venv', '.venv-kbd', '__pycache__', 'node_modules')]
             for name in files:
                 if name.endswith(('.raw', '.onnx', '.npy', '.npz', '.pyc', '.png')) or name == 'test_project.py':
                     continue
