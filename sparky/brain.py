@@ -6,12 +6,13 @@ there is no API key anywhere in Sparky. A reset is simply a new process.
 import asyncio
 import json
 import os
+import shlex
 import signal
 
 
 class Brain:
     def __init__(self, emit, persona, model=None, workdir=None, command='claude', chrome=False,
-                 effort=None):
+                 effort=None, autocompact=None, compact_file=None):
         self.emit = emit            # async callable(event dict)
         self.persona = persona
         self.persona_file = None
@@ -21,6 +22,10 @@ class Brain:
         self.command = command
         self.chrome = chrome        # give it the Claude in Chrome browser tools
         self.effort = effort        # reasoning effort; None = Claude Code's setting
+        self.autocompact = autocompact      # compact the session by itself above this many tokens (>= 100000)
+        self.compact_file = compact_file    # what a compaction summary must keep (read by a hook on this process only)
+        self.context = 0                    # tokens in the context as of the last reply
+        self.compacting = False
         self.proc = None
         self.busy = False
         self.session = None
@@ -46,6 +51,13 @@ class Brain:
             args += ['--effort', self.effort]
         if self.chrome:
             args.append('--chrome')
+        if self.autocompact:
+            args += ['--autocompact', str(int(self.autocompact))]
+        if self.compact_file and os.path.isfile(self.compact_file):
+            # Passed to this process alone: the user's own Claude Code settings are never touched.
+            hook = {'hooks': {'PreCompact': [{'matcher': '', 'hooks': [
+                {'type': 'command', 'command': 'cat ' + shlex.quote(self.compact_file)}]}]}}
+            args += ['--settings', json.dumps(hook)]
         env = {k: v for k, v in os.environ.items() if k != 'ANTHROPIC_API_KEY'}
         self.proc = await asyncio.create_subprocess_exec(
             *args, cwd=self.workdir, env=env, limit=16 * 1024 * 1024,
@@ -82,6 +94,14 @@ class Brain:
         self.busy = True
         self.proc.stdin.write((json.dumps(msg) + '\n').encode())
         await self.proc.stdin.drain()
+
+    async def compact(self, instructions=''):
+        """Compact the session now, in place. `instructions` adds to what the PreCompact hook asks to keep."""
+        if self.proc is None or self.proc.returncode is not None or self.busy:
+            return False
+        self.compacting = True
+        await self.ask('/compact ' + instructions.strip())
+        return True
 
     async def interrupt(self):
         """Abandon the turn in progress but keep the conversation."""
@@ -129,7 +149,18 @@ class Brain:
                 await self.emit({'type': 'delta', 'text': delta['text']})
             elif ev.get('type') == 'content_block_stop':
                 await self.emit({'type': 'delta', 'text': '\n'})
+        elif kind == 'system' and e.get('subtype') == 'compact_boundary':
+            m = e.get('compact_metadata') or {}
+            self.context = m.get('post_tokens') or self.context
+            print(f"compacted ({m.get('trigger')}): {m.get('pre_tokens')} -> {m.get('post_tokens')} tokens "
+                  f"in {(m.get('duration_ms') or 0) / 1000:.1f}s", flush=True)
+            await self.emit({'type': 'compact', 'before': m.get('pre_tokens'), 'after': m.get('post_tokens'),
+                             'trigger': m.get('trigger')})
         elif kind == 'assistant' and not e.get('parent_tool_use_id'):
+            u = (e.get('message') or {}).get('usage') or {}
+            if u:
+                self.context = (u.get('input_tokens') or 0) + (u.get('cache_read_input_tokens') or 0) \
+                    + (u.get('cache_creation_input_tokens') or 0)
             for block in e.get('message', {}).get('content', []):
                 if block.get('type') == 'tool_use':
                     inp = block.get('input', {})
@@ -140,5 +171,8 @@ class Brain:
             self.busy = False
             text = e.get('result') or ''.join(self._text).strip()
             self._text = []
+            if self.compacting:
+                self.compacting = False
+                return await self.emit({'type': 'compacted'})
             await self.emit({'type': 'done', 'text': text, 'error': bool(e.get('is_error')),
                              'ms': e.get('duration_ms'), 'turns': e.get('num_turns')})

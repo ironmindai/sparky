@@ -39,6 +39,11 @@
 # low | medium | high; empty = Claude Code's setting
 # effort = ""   # restart to apply
 
+# Compact Sparky's own session by itself once its context passes this many tokens (at least 
+# 100000; 0 = Claude Code's default). Passed to Sparky's Claude process only: your other Claude 
+# Code use is never touched.
+# autocompact_tokens = 200000   # restart to apply
+
 # Browser tools (Claude in Chrome): web pages are read and driven directly instead of by 
 # screenshot and pixel clicks.
 # chrome = true   # restart to apply

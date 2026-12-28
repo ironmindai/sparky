@@ -86,6 +86,9 @@ DEFAULTS = {
     'barge_in': True,            # talking over Sparky interrupts it, no wake word needed
     'model': '',                 # Claude model alias; empty = Claude Code's default
     'effort': '',                # low | medium | high; empty = Claude Code's setting
+    # Compact Sparky's own session by itself once its context passes this many tokens (at least 100000; 0 = Claude
+    # Code's default). Passed to Sparky's Claude process only: your other Claude Code use is never touched.
+    'autocompact_tokens': 200000,
     # Browser tools (Claude in Chrome): web pages are read and driven directly
     # instead of by screenshot and pixel clicks.
     'chrome': True,
@@ -179,6 +182,9 @@ TRAILING = {'please', 'sparky', 'a', 'sec', 'second', 'seconds', 'minute', 'mome
             'mate', 'for', 'bit', 'then', 'just'}
 RESET = {'reset', 'new session', 'start over', 'start a new session', 'fresh start', 'wipe',
          'wipe yourself', 'clear your memory', 'forget everything', 'new chat'}
+# "Compact the session": shrink the context in place, keeping what matters (see compact.md).
+COMPACT_RE = re.compile(r"^(?:please )?(?:compact|compress|condense|shrink|summari[sz]e)(?: (?:the|your|this))?"
+                        r"(?: (?:session|context|memory|conversation|chat))?(?: please)?$")
 # A reset asked for in other words. Kept to short utterances, and not when
 # the "session" or "chat" is clearly something in another program.
 RESET_RE = re.compile(
@@ -205,7 +211,7 @@ def says_stop(key):
     return any(w == 'stop' and words[i - 1:i] != ['non'] for i, w in enumerate(words))
 
 
-RESTART_KEYS = {'model','effort', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'detector_min_loudness', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast',
+RESTART_KEYS = {'model','effort','autocompact_tokens', 'chrome', 'whisper_model', 'whisper_device', 'min_loudness', 'min_loudness_speaking', 'detector_min_loudness', 'wake_model', 'skip_room_talk', 'voice', 'voice_fast',
                 'speak', 'early_wake'}
 
 
@@ -290,7 +296,8 @@ class Sparky:
                 persona += '\n\n' + f.read()
         self.brain = Brain(self.on_brain, persona, cfg['model'] or None,
                            os.path.join(DATA, 'workspace'), chrome=cfg['chrome'],
-                           effort=cfg['effort'] or None)
+                           effort=cfg['effort'] or None, autocompact=cfg['autocompact_tokens'] or None,
+                           compact_file=os.path.join(HERE, 'compact.md'))
         self.brain.persona_file = os.path.join(HERE, 'persona.md')
         self.brain.persona_local = os.path.join(CONFIG_DIR, 'persona.local.md')
         # its own cwd: `sparky history` archives every session of workspace/, and workers are not conversations
@@ -340,6 +347,11 @@ class Sparky:
     def talking(self):
         """Sound is actually coming out (not paused, not merely queued on hold)."""
         return bool(self.voice and self.voice.pending and not self.voice.paused)
+
+    def speech_outstanding(self):
+        """Sparky has speech still to deliver, even if paused for a noise: only "stop" counts as a trigger then.
+        (A barge-in with real words still goes through the transcript path.)"""
+        return bool(self.voice and self.voice.pending and not self.on_hold) or self.soft_hold
 
     def is_echo(self, key):
         """Is this 'interruption' just our own voice coming back through the mic?"""
@@ -533,9 +545,9 @@ class Sparky:
                 f" starting {' '.join(head)!r}, possibly the name misheard ({loud})" if near else f' ({loud})'
             print(f'ignored {words}-word utterance ({seconds:.1f}s){what}: {why}', flush=True)
             return False
-        if interrupting and not addressed and not halt and (len(key.split()) < 3 or seconds < 1.5):
-            # He spoke over us and it came through garbled ("stop" heard as
-            # "stuff"). Never talk over him: go quiet and listen. Nothing is
+        if interrupting and not addressed and not halt and len(key.split()) < 3:
+            # He spoke over us and it came through as a word or two ("stop" heard as
+            # "stuff"; three or more, even quick ones, are a real sentence and go on to be answered). Never talk over him: go quiet and listen. Nothing is
             # done with the words; "go on" picks the speech back up.
             await self.emit({'type': 'heard', 'text': text})
             print(f"   -> not a command; pausing {self.cfg['noise_hold_seconds']:g}s and listening", flush=True)
@@ -559,6 +571,10 @@ class Sparky:
             await self.stop(dormant=halt != 'hold')
             if halt == 'hold':
                 self.open_floor()   # "hang on" during a job: dropped, but listening
+            return True
+        if COMPACT_RE.match(key):
+            await self.emit({'type': 'heard', 'text': text})
+            await self.compact()
             return True
         if key in RESET or (len(key.split()) <= 12 and RESET_RE.search(key)):
             await self.emit({'type': 'heard', 'text': text})
@@ -644,9 +660,13 @@ class Sparky:
             return self.wake_heard(score)
         # Only speech he can hear drowns out the words: queued or rendering speech does not.
         if word == 'stop' and self.voice and self.voice.audible:
-            self.kw = ('stop', now)
-            print(f'word detector: stop ({score:.2f})', flush=True)
-            asyncio.ensure_future(self._kw_halt(True))
+            # Go quiet this instant, but let the words decide: the detector fires on ordinary speech
+            # ("yes let's do it" scored 1.00), and a wrong halt would also throw those words away.
+            self.kw = ('stop?', now)
+            print(f'word detector: stop ({score:.2f}), paused; waiting for the words', flush=True)
+            self.voice.pause()
+            epoch = self.hold_epoch
+            self.loop.call_later(6, lambda: self._kw_unpause(epoch))
         elif word == 'stop' and (self.brain.busy and not self.halting or self.voice and self.voice.speaking):
             # Working or about to speak, still silent: Whisper hears clearly, and room talk fools the detector: let the words decide.
             self.kw = ('stop?', now)
@@ -664,6 +684,14 @@ class Sparky:
         save_clip(fire['word'], 'positive' if ok else 'false', fire['clip'])
         print(f"   -> {fire['word']} detector was {'right' if ok else 'wrong'}; clip kept to learn from", flush=True)
 
+    def _kw_unpause(self, epoch):
+        """The detector paused us but no words ever came to confirm it: carry on."""
+        if epoch == self.hold_epoch and self.voice and self.voice.paused \
+                and not (self.on_hold or self.soft_hold or self.hearing):
+            print('   -> nothing followed the stop detector; carrying on', flush=True)
+            self.kw = None
+            self.voice.resume()
+
     async def _kw_halt(self, dormant):
         await self.emit({'type': 'heard', 'text': 'stop' if dormant else 'hang on'})
         await self.stop(dormant=dormant)
@@ -672,7 +700,7 @@ class Sparky:
 
     def wake_heard(self, score=0.0):
         """The trained detector heard the name end: acknowledge it now, mid-sentence."""
-        if self.woke_early or self.talking():
+        if self.woke_early or self.talking() or self.speech_outstanding():
             return
         self.woke_early, self.woke_at = True, time.monotonic()
         print(f'name detector fired ({score:.2f})', flush=True)
@@ -681,7 +709,7 @@ class Sparky:
 
     async def on_partial(self, text):
         """An early look at speech still in progress: acknowledge the name now."""
-        if self.quiet or self.deaf or self.woke_early or self.talking():
+        if self.quiet or self.deaf or self.woke_early or self.talking() or self.speech_outstanding():
             return
         if text and self.parse(text)[0]:
             self.woke_early = True
@@ -839,6 +867,16 @@ class Sparky:
                 pass
             return True
         return False
+
+    async def compact(self):
+        """Compact the session on request: same session, same process, the summary steered by compact.md."""
+        self.working_sound(False)
+        if self.voice:
+            self.voice.stop()
+        if not await self.brain.compact():
+            return self.say(['Not now, I am in the middle of something.'])
+        self.say(['Compacting.'])
+        await self.set_state()
 
     async def reset(self, announce=True):
         self.kill_keyboard()
@@ -1121,7 +1159,14 @@ class Sparky:
             self.say(self.sentences.feed(e['text']))
         elif kind == 'tool':
             await self.emit(e)
+        elif kind == 'compact':
+            await self.emit(e)
+        elif kind == 'compacted':
+            self.say([f"Done. Context is down to {(self.brain.context or 0) // 1000}k."])
+            await self.set_state()
         elif kind == 'done':
+            if self.brain.context:
+                print(f'context: {self.brain.context // 1000}k tokens', flush=True)
             halted, self.halting = self.halting, False
             self.working_sound(False)
             if halted:

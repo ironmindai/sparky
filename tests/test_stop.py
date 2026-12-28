@@ -13,7 +13,7 @@ from sparky import daemon      # noqa: E402
 
 class StopDetector(unittest.IsolatedAsyncioTestCase):
     async def hit(self, busy, speaking, audible):
-        """-> (what the detector did, whether it halted at once)."""
+        """-> (what the detector did, whether it halted at once, whether it paused the voice)."""
         halts = []
 
         async def halt(dormant):
@@ -24,18 +24,22 @@ class StopDetector(unittest.IsolatedAsyncioTestCase):
         s.trainer = s.kw = None
         s.hearing, s.heard_end = True, time.monotonic()
         s.brain = types.SimpleNamespace(busy=busy)
-        s.voice = types.SimpleNamespace(speaking=speaking, audible=audible)
+        s.hold_epoch = 0
+        s.loop = types.SimpleNamespace(call_later=lambda *a: None)
+        s.paused = []
+        s.voice = types.SimpleNamespace(speaking=speaking, audible=audible, pause=lambda: s.paused.append(1))
         s._kw_halt = halt
         s.keyword('stop', 0.9)
         await asyncio.sleep(0)
-        return s.kw and s.kw[0], bool(halts)
+        return s.kw and s.kw[0], bool(halts), bool(s.paused)
 
-    async def test_halts_at_once_only_over_audible_speech(self):
-        self.assertEqual(await self.hit(busy=True, speaking=True, audible=True), ('stop', True))
-        self.assertEqual(await self.hit(busy=True, speaking=True, audible=False), ('stop?', False))
-        self.assertEqual(await self.hit(busy=False, speaking=True, audible=False), ('stop?', False))
-        self.assertEqual(await self.hit(busy=True, speaking=False, audible=False), ('stop?', False))
-        self.assertEqual(await self.hit(busy=False, speaking=False, audible=False), (None, False))
+    async def test_pauses_over_audible_speech_and_never_halts_unconfirmed(self):
+        # Audible: go quiet at once, but only the words may halt (the detector fires on ordinary speech).
+        self.assertEqual(await self.hit(busy=True, speaking=True, audible=True), ('stop?', False, True))
+        self.assertEqual(await self.hit(busy=True, speaking=True, audible=False), ('stop?', False, False))
+        self.assertEqual(await self.hit(busy=False, speaking=True, audible=False), ('stop?', False, False))
+        self.assertEqual(await self.hit(busy=True, speaking=False, audible=False), ('stop?', False, False))
+        self.assertEqual(await self.hit(busy=False, speaking=False, audible=False), (None, False, False))
 
 
 if __name__ == '__main__':
