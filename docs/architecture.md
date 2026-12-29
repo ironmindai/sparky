@@ -27,6 +27,7 @@ reads from it or sends it commands over a Unix socket.
 | History | `sparky/history.py` | Distils every Claude Code session into a small searchable JSON archive. |
 | Face | `extension/sparky@iron-mind.ai/` | Shell extension: top-bar state and menu, the orb (`face.js` drawing, `face-gpu.js` shader), the training panel. |
 | Virtual keyboard | `sparky/kbd.py`, `kbdlayout.py`, `desk/inject.py`, `extension/…/keyboard.js` | See [The virtual keyboard](#the-virtual-keyboard). |
+| Radio | `sparky/radio.py`, `radioapp.py`, `radioview.py`, `radiotrack.py` | See [The radio](#the-radio). |
 | Desktop control | `desk/`, `extension/desk@iron-mind.ai/`, `skill/desk/` | See [desk.md](desk.md). |
 
 ## The socket protocol
@@ -36,7 +37,7 @@ event and a replay of recent events. `sparky/daemon.py` (`Sparky.client`) is the
 
 Commands: `ask`, `say`, `stop`, `reset`, `set`, `hear` (test: act as if this was said), `face`,
 `train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), the job commands behind `sparky job`, `keyboard` (the virtual keyboard: answers with a `note` when it ends), `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
-Events: `status`, `state` (idle, hearing, attentive, thinking, speaking, quiet), `heard`, `delta`, `tool`,
+Events: `status`, `state` (idle, hearing, processing, attentive, thinking, speaking, quiet), `heard`, `delta`, `tool`,
 `reply`, `reset`, `quiet` (`on`, `until`, `reason`), `jobs` (the job list, on every change), `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
 second, only to clients that subscribed).
 
@@ -145,6 +146,22 @@ for 0.7 seconds (`keyboard_dwell`) and the ring of sparks around it fills up; at
   faster. Shift, Caps, Enter, Done and Cancel do not repeat, so they need the finger to leave first.
 - **Hands.** Every detected hand is drawn as a skeleton, pointing or not, so you can see what the tracker sees; only a hand
   with its index finger out becomes a pointer.
+
+## The radio
+
+`sparky radio` is independent of the voice service. `sparky/radio.py` holds the stations, the controls (pressed
+like keys of the virtual keyboard, through `kbdlayout.Engine`) and the command line, which talks JSON lines to
+`$XDG_RUNTIME_DIR/sparky-radio.sock`.
+
+- **A process of its own** (`sparky/radioapp.py`, system Python, the transient user unit `sparky-radio`): a GTK 3
+  window through XWayland (so it can be put in a corner), a GStreamer player that reconnects a dropped stream, and
+  the socket. `radioview.py` draws the set with Cairo; `tools/radio-render.py` renders it to PNG files.
+- **Camera.** `sparky/radiotrack.py` runs in `.venv-kbd` only while the set is visible: not while the screen is
+  locked, and not while the virtual keyboard is up (the music plays on).
+- **Voice.** A station change is announced through the daemon's `say`, with the music turned down meanwhile.
+  Background workers may only `list` and `status`.
+- Station, volume and place are remembered in `~/.local/state/sparky/radio.json`. Tested without window, camera
+  or sound in `tests/test_radio.py`.
 
 ## Design findings worth keeping
 

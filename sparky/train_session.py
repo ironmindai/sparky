@@ -251,12 +251,15 @@ def train(words):
         positives = load(word, 'positive')
         others = [c for w in everyone if w != word for c in load(w, 'positive')]
         mistakes = load(word, 'false')
-        pos, neg = T.examples(features, positives, speech + others + mistakes, room)
+        # The name wakes the machine from silence and noise alike, so it also learns made-up noises
+        # and has to be surer than "stop", which only counts while it is talking or working.
+        name = word != 'stop'
+        pos, neg = T.examples(features, positives, speech + others + mistakes + (T.noises() if name else []), room)
         if not len(pos) or not len(neg):
             results[word] = None
             continue
         head = T.fit(pos, neg, word)
-        head.threshold = 0.8
+        head.threshold = 0.95 if name else 0.8
         head.save(os.path.join(MODELS, slug(word) + '.npz'))
         results[word] = (len(positives), len(pos), len(neg), len(mistakes))
     return results

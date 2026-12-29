@@ -43,6 +43,8 @@ def toml(v):
         return 'true' if v else 'false'
     if isinstance(v, str):
         return '"' + v.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(v, dict):
+        return '{ ' + ', '.join(f'{k} = {toml(x)}' for k, x in v.items()) + ' }'
     if isinstance(v, list):
         return '[' + ', '.join(toml(x) for x in v) + ']'
     return repr(v)

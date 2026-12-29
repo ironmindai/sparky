@@ -84,7 +84,10 @@ DEFAULTS = {
     # over Sparky already pauses it for noise_hold_seconds, and "stop" ends it.
     'hold_words': [],
     'followup': 'always',        # always | question | never: when that window opens after a reply
-    'barge_in': True,            # talking over Sparky interrupts it, no wake word needed
+    # Talking over Sparky interrupts it, no wake word needed. false (for a noisy room): speech and noise neither
+    # pause nor stop it; only "stop" (or another stop command, not a mere "okay" or "thanks") and a sentence with
+    # its name cut in.
+    'barge_in': True,
     'model': '',                 # Claude model alias; empty = Claude Code's default
     'effort': '',                # low | medium | high; empty = Claude Code's setting
     # Compact Sparky's own session by itself once its context passes this many tokens (at least 100000; 0 = Claude
@@ -98,6 +101,11 @@ DEFAULTS = {
     # the background), so this only matters when it is quiet. Higher ignores far-away
     # voices; lower hears you from further away or when you speak softly.
     'min_loudness': 50,
+    # A pause this long (milliseconds) ends what you are saying. Longer lets you take a breath
+    # mid-sentence; every reply then starts that much later.
+    'end_silence_ms': 900,
+    # The longest you can talk in one go, in seconds; past it, what you have said so far is acted on.
+    'max_talk_seconds': 60,
     # The name and "stop" detectors trained from your recordings tend to misfire on near-silence, so a
     # hit counts only if the sound it fired on was at least this loud (same scale as min_loudness).
     # Quieter speech is still listened to and understood from its words. 0 turns this off.
@@ -171,6 +179,14 @@ DEFAULTS = {
     # Show each character for a moment as it is typed. Off: only a dot per character appears, and the overlay is
     # never told which keys were pressed. `sparky keyboard --peek` turns it on for one session.
     'keyboard_peek': False,
+    # The on-screen radio (`sparky radio`, worked by hand like the keyboard). Its stations, the first six on the
+    # preset buttons; empty means the built-in ones (sparky/radio.py). Each is { name = "...", url = "...",
+    # short = "button label", kind = "chill", say = "as spoken", dial = "105.1" }; name and url are required.
+    'radio_stations': [],
+    # Seconds to hold a fingertip on a control of the radio to press it.
+    'radio_dwell': 0.8,
+    # How wide the radio is on screen, in pixels (it is half as tall).
+    'radio_size': 780,
 }
 # How long a gap must last before a job report is spoken into it.
 REPORT_SETTLE = 0.6
@@ -260,6 +276,10 @@ class Sparky:
         self.attentive_until = 0.0
         self.expects_answer = False
         self.onset_in_window = False
+        self.onset_over_speech = False   # he started talking while Sparky had speech to deliver
+        self.summoned = False            # only the name was said: it is waiting for the request
+        self.stopped_by_ear = False      # a "stop" was already acted on while the utterance was still going
+        self.processing = False          # he has stopped talking and it is being turned into text
         self.reset_after_reply = False   # Sparky itself asked for a fresh session
         self.floor_open = False          # a follow-up window is running
         self.t_heard, self.t_marks = None, set()
@@ -334,15 +354,51 @@ class Sparky:
                 state = 'thinking'
             elif self.talking():
                 state = 'speaking'
-            elif self.hearing:
+            elif self.processing and self.engaged():    # above 'hearing', which lasts until the words are ready
+                state = 'processing'
+            elif self.hearing and self.engaged():
                 state = 'hearing'
             elif time.monotonic() < self.attentive_until:
-                state = 'attentive'
+                state = 'hearing' if self.summoned else 'attentive'
             else:
                 state = 'idle'
         if state != self.state:
             self.state = state
             await self.emit({'type': 'state', 'state': state})
+
+    def engaged(self):
+        """Is what the microphone picks up meant for Sparky: its name was heard, or the floor is open. The
+        voice detector alone fires on any noise, which must not look like listening."""
+        return bool(self.woke_early or self.onset_in_window or time.monotonic() < self.attentive_until
+                    or self.on_hold or self.soft_hold or (self.voice and self.voice.paused))
+
+    def only_stop_cuts_in(self):
+        """Speech is being delivered that talking over must not pause (barge_in off)."""
+        return bool(not self.cfg['barge_in'] and self.voice and self.voice.speaking
+                    and not (self.quiet or self.deaf or (self.trainer and self.trainer.returncode is None)))
+
+    async def on_stop_words(self, text, detector=False):
+        """Words read from the last moment of sound while Sparky is talking: halt now if they are a stop.
+        `detector`: the trained "stop" detector fired on them, so a word or two of what Sparky is saying may be
+        mixed in. Any other word makes it talk about stopping, not a stop ("we should stop by the shop")."""
+        if not self.only_stop_cuts_in():
+            return
+        key = plain(text)
+        words = set(key.split())
+        extra = words - {'stop', 'it', 'that', 'talking', 'please', 'sparky', 'hey', 'okay', 'ok', 'no', 'uh'}
+        ours = set(plain(self.reply_text).split())
+        near = detector and len(key.split()) <= 4 and extra <= ours and not extra & {"don't", 'not'}
+        said = says_stop(key)
+        if detector and key == 'stopped':       # how a clipped "stop" tends to be read
+            said, extra = True, set()
+        if not said or (extra and not near) or (says_stop(plain(self.reply_text)) and self.is_echo(key)):
+            return
+        print(f'stop heard while talking ({"detector" if detector else "words"}): {text!r}', flush=True)
+        if detector and self.fire and self.fire['word'] == 'stop':
+            self.judge_fire('stop')
+        self.kw = None
+        self.stopped_by_ear = True
+        await self._kw_halt(True)
 
     def talking(self):
         """Sound is actually coming out (not paused, not merely queued on hold)."""
@@ -423,6 +479,13 @@ class Sparky:
         held = bool(self.voice and self.voice.paused)   # our own speech is paused for this
         self.woke = self.woke_early and time.monotonic() - self.woke_at < 10   # wake sound already given?
         self.woke_early = False
+        self.processing = False         # the words are here
+        if self.stopped_by_ear:         # this is the utterance the "stop" was in: nothing else to do with it
+            self.stopped_by_ear = False
+            if not self.parse(text)[0]:
+                self.fire = self.kw = None
+                await self.set_state()
+                return
         self.hold_epoch += 1            # whatever was pending, this utterance decides now
         outcome = await self.consider(text, seconds, took, held, info or {})
         self.judge_fire(text)
@@ -469,8 +532,13 @@ class Sparky:
         loud = f"level {info.get('level', '?')} vs gate {info.get('gate', '?')}"
         level, gate = info.get('level'), info.get('gate')
         claimed = False
+        barge = self.cfg['barge_in']
+        # barge_in off: speech that overlapped Sparky's own leaves it talking unless it is a stop or names it.
+        still_talking = not barge and bool(self.voice and self.voice.speaking)
+        talked_over = still_talking or (not barge and self.onset_over_speech)
         if self.kw and self.kw[0] == 'stop?':
-            claimed = time.monotonic() - self.kw[1] < 6
+            # Without the pause the utterance may run on over Sparky's voice, so the claim is kept longer.
+            claimed = time.monotonic() - self.kw[1] < (6 if barge else 60)
             self.kw = None      # a claim is about this utterance only
         # Clearly a voice, not a blip: at least twice the bar it had to clear.
         clear = not isinstance(level, (int, float)) or not gate or level >= 2 * gate
@@ -497,7 +565,13 @@ class Sparky:
             return False
         if not addressed and plain(text) in RESUME and (self.on_hold or self.soft_hold):
             return 'resume'
-        if interrupting and not addressed and not self.stop_kind(key) and self.is_echo(key):
+        # "stop" confirmed by the words, even with some of our own voice mixed into them (unless we said "stop").
+        if talked_over and claimed and says_stop(plain(text)) and not (self.quiet or self.deaf) \
+                and not (says_stop(plain(self.reply_text)) and self.is_echo(key)):
+            print('   -> stop confirmed by the words', flush=True)
+            await self._kw_halt(True)
+            return True
+        if (interrupting or talked_over) and not addressed and not self.stop_kind(key) and self.is_echo(key):
             print('   -> our own voice coming back; carrying on', flush=True)
             return False
         if self.quiet or self.deaf:
@@ -506,6 +580,12 @@ class Sparky:
             print('   -> stop confirmed by the words', flush=True)
             await self._kw_halt(True)
             return True
+        if talked_over and not addressed:
+            if still_talking:
+                return await self.over_speech(key, claimed)
+            # Our speech ended before he did: an early answer, if it is clearly a voice.
+            if not clear and not self.stop_kind(key):
+                return False
         speaking = bool(self.voice and self.voice.pending)
         attentive = self.onset_in_window or time.monotonic() < self.attentive_until
         # Words Whisper invents from noise count for nothing unless they are a
@@ -545,7 +625,7 @@ class Sparky:
                 f" starting {' '.join(head)!r}, possibly the name misheard ({loud})" if near else f' ({loud})'
             print(f'ignored {words}-word utterance ({seconds:.1f}s){what}: {why}', flush=True)
             return False
-        if interrupting and not addressed and not halt and len(key.split()) < 3:
+        if interrupting and barge and not addressed and not halt and len(key.split()) < 3:
             # He spoke over us and it came through as a word or two ("stop" heard as
             # "stuff"; three or more, even quick ones, are a real sentence and go on to be answered). Never talk over him: go quiet and listen. Nothing is
             # done with the words; "go on" picks the speech back up.
@@ -586,10 +666,11 @@ class Sparky:
             if not self.woke:
                 self.chime('wake')
             self.open_floor()
+            self.summoned = True
             return True
         if speaking:
             self.voice.stop()
-        if self.brain.busy and interrupting:
+        if self.brain.busy and (interrupting or still_talking):
             await self.brain.interrupt()    # he cut in: drop what it was doing
         # The name starts a request with the crystal sound (unless it already
         # sounded mid-sentence); a follow-up, which needs no name, gets the plain tick.
@@ -597,6 +678,24 @@ class Sparky:
         self.t_heard, self.t_marks = info.get('finished') if info else None, set()
         self.trace('chime', f'transcribed in {took:.2f}s')
         await self.ask(command if addressed else text, heard=text)
+        return True
+
+    async def over_speech(self, key, claimed):
+        """barge_in off, no name, and Sparky is still talking: only a stop gets through."""
+        halt = self.stop_kind(key)
+        words = key.split()
+        # A muttered "okay" or "thanks" is not a stop, unless the trained detector heard "stop" in it.
+        stop = halt == 'stop' and (claimed or self.halt_phrase not in ACKS)
+        # "stop" heard by the words alone, with a stray word or two around it.
+        stop = stop or (says_stop(key) and len(words) <= 3 and not {"don't", 'not'} & set(words))
+        hold = halt == 'hold' and self.brain.busy and self.halt_phrase not in ACKS
+        if not (stop or hold):
+            print('   -> talking on (barge_in is off; say "stop" or the name)', flush=True)
+            return False
+        await self.emit({'type': 'heard', 'text': 'stop' if stop else 'hang on'})
+        await self.stop(dormant=stop)
+        if not stop:
+            self.open_floor()
         return True
 
     def trace(self, mark, note=''):
@@ -659,7 +758,8 @@ class Sparky:
         if word == 'sparky':
             return self.wake_heard(score)
         # Only speech he can hear drowns out the words: queued or rendering speech does not.
-        if word == 'stop' and self.voice and self.voice.audible:
+        # With barge_in off it talks on until the words confirm it: road noise can fool the detector too.
+        if word == 'stop' and self.voice and self.voice.audible and self.cfg['barge_in']:
             # Go quiet this instant, but let the words decide: the detector fires on ordinary speech
             # ("yes let's do it" scored 1.00), and a wrong halt would also throw those words away.
             self.kw = ('stop?', now)
@@ -681,6 +781,8 @@ class Sparky:
             return
         addressed, _ = self.parse(text)
         ok = addressed if fire['word'] == 'sparky' else bool(self.stop_kind(plain(text)))
+        if fire['word'] == 'sparky' and not ok and re.search(r'\bspark', plain(text)):
+            return      # "Spark", "sparking": most likely the name misheard, so not something to unlearn
         save_clip(fire['word'], 'positive' if ok else 'false', fire['clip'])
         print(f"   -> {fire['word']} detector was {'right' if ok else 'wrong'}; clip kept to learn from", flush=True)
 
@@ -706,6 +808,7 @@ class Sparky:
         print(f'name detector fired ({score:.2f})', flush=True)
         asyncio.ensure_future(self.emit({'type': 'wake'}))
         self.chime('wake')
+        asyncio.ensure_future(self.set_state())
 
     async def on_partial(self, text):
         """An early look at speech still in progress: acknowledge the name now."""
@@ -713,7 +816,9 @@ class Sparky:
             return
         if text and self.parse(text)[0]:
             self.woke_early = True
+            self.woke_at = time.monotonic()
             self.chime('wake')
+            await self.set_state()
 
     def working_sound(self, on, delay=None):
         """Start (after a delay) or stop the quiet 'still working' sound."""
@@ -749,6 +854,7 @@ class Sparky:
 
     def _new_turn(self):
         self.floor_open = False     # the conversation goes on; no power-down
+        self.summoned = False
         self.halting = False
         self.on_hold = False
         self.reply_text = ''
@@ -764,6 +870,7 @@ class Sparky:
         self.halting = self.brain.busy     # cleared when the job reports back
         self.on_hold = False
         self.expects_answer = False        # a stop does not open the floor
+        self.summoned = False
         if self.voice:
             self.voice.stop()
         await self.brain.interrupt()
@@ -1120,7 +1227,7 @@ class Sparky:
         self.quiet, self.quiet_reason, self.quiet_until = on, reason, until
         if changed or announce:
             if on and changed:
-                self.floor_open = self.hearing = self.on_hold = self.soft_hold = False
+                self.floor_open = self.hearing = self.processing = self.on_hold = self.soft_hold = False
                 self.working_sound(False)
                 if self.voice:
                     self.voice.stop()
@@ -1226,6 +1333,7 @@ class Sparky:
     def open_floor(self):
         """Accept speech without the wake word for a few seconds."""
         self.expects_answer = False
+        self.summoned = False
         self.floor_open = True
         self.attentive_until = time.monotonic() + self.cfg['followup_seconds']
         self.loop.call_later(self.cfg['followup_seconds'] + 0.1,
@@ -1250,12 +1358,22 @@ class Sparky:
         if not on:
             self.heard_end = time.monotonic()
         if on:  # judge the window by when he started talking, not when he finished
+            self.processing = False
+            self.stopped_by_ear = False
+            if time.monotonic() - self.woke_at > 2:
+                self.woke_early = False     # left over from a detector hit after the last utterance
+            self.onset_over_speech = bool(self.voice and self.voice.speaking)
             self.onset_in_window = time.monotonic() < self.attentive_until
             if self.ambient.running:    # he is speaking: go quiet at once
                 self.ambient.stop()
                 self.ambient_held = True
-        if on and self.voice and self.voice.speaking and not (self.quiet or self.deaf):
+        if on and self.cfg['barge_in'] and self.voice and self.voice.speaking and not (self.quiet or self.deaf):
             self.voice.pause()      # someone is talking over us: hold and listen
+        await self.set_state()
+
+    async def on_processing(self, on):
+        """He stopped talking and it is being turned into text (or, off: he went on, or it was nothing)."""
+        self.processing = on and not (self.quiet or self.deaf)
         await self.set_state()
 
     def start_speech(self):
@@ -1284,11 +1402,15 @@ class Sparky:
                     lambda on: self.from_thread(self.on_hearing(on)),
                     self.cfg['whisper_model'], self.cfg['whisper_device'],
                     is_speaking=self.talking,
+                    on_processing=lambda on: self.from_thread(self.on_processing(on)),
                     on_partial=lambda text: self.from_thread(self.on_partial(text)),
                     early=self.cfg['early_wake'],
                     min_rms=self.cfg['min_loudness'], speak_rms=self.cfg['min_loudness_speaking'],
+                    end_silence_ms=self.cfg['end_silence_ms'], max_seconds=self.cfg['max_talk_seconds'],
                     on_level=lambda v: self.send_level('in', v),
                     skip_check=self.can_skip_transcribing,
+                    stop_wanted=self.only_stop_cuts_in,
+                    on_stop_words=lambda text, hit: self.from_thread(self.on_stop_words(text, hit)),
                     detector_min_loudness=self.cfg['detector_min_loudness'],
                     wake_heads=heads, on_wake=lambda word, score, clip: self.loop.call_soon_threadsafe(self.keyword, word, score, clip))
                 self.ears.paused = self.quiet

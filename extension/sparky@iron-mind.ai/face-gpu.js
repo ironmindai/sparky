@@ -11,8 +11,6 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
 
-import {BINS} from './face.js';
-
 export const MAX_POINTS = 240;      // size of the shader's array of sparks
 
 const FRAGMENT = `
@@ -76,37 +74,15 @@ export class GpuOrb {
 
     // Work out this frame and hand it to the shader. The actor is a square of any size.
     update() {
-        const orb = this.orb, p = orb.presence;
-        const base = 0.215 * orb.cur.pull * (0.8 + 0.2 * p) * (1 + 0.025 * Math.sin(orb.t * 0.9));
-        const dim = orb.cur.dim * p, L = orb.level;
-        const step = Math.max(orb.detail | 0 || 1, Math.ceil(orb.n / this.maxPoints));
-        orb.project(0.5, 0.5, base, 1, 0.0016, step);
-
-        const buf = this._buf;
-        let o = 0;
-        for (let i = 0; i < orb.n; i += step) {
-            const b = orb.bin[i];
-            buf[o++] = orb.sx[i]; buf[o++] = orb.sy[i];
-            buf[o++] = orb.sr[i] * 1.5;
-            buf[o++] = (0.14 + 0.62 * (b + 0.5) / BINS) * (b < 2 ? 0.7 : 1) * 1.15;
-        }
-        for (; o < buf.length; o += 4)      // mark the unused tail so the shader stops early
-            buf[o + 3] = 0;
-
-        let ringR = 0, ringA = 0;
-        if (orb.pulseT < 1) {
-            const q = orb.pulseT;
-            ringR = base * (1.05 + 1.7 * (1 - Math.pow(1 - q, 3)));
-            ringA = 0.7 * (1 - q) * (1 - q);
-        }
+        const orb = this.orb, buf = this._buf;
+        const {bloom, core, dim, ringR, ringA} = orb.sparks(buf, this.maxPoints);
         if (this._loc === null || this._loc.some(l => l < 0)) {
             const loc = ['U0', 'U1', 'P', 'COL'].map(n => this.fx.get_uniform_location(n));
             if (loc.some(l => l < 0))
                 return;             // the pipeline is built on the first paint
             this._loc = loc;
         }
-        this.fx.set_uniform_float(this._loc[0], 4, [Math.min(1, (orb.cur.glow * 2.0 + 0.45 * L) * dim),
-            Math.min(1, (0.16 + 0.50 * L) * dim), dim, 0]);
+        this.fx.set_uniform_float(this._loc[0], 4, [bloom, core, dim, 0]);
         this.fx.set_uniform_float(this._loc[1], 4, [ringR, ringA, 0, 0]);
         this.fx.set_uniform_float(this._loc[2], 4, buf);
         this.fx.set_uniform_float(this._loc[3], 3, orb.color.map(v => v / 255));

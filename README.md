@@ -81,10 +81,11 @@ Say **"Sparky, what time is it?"** The first answer takes a few seconds while Cl
 | "Sparky, ..." | Takes the request. After it answers a question you can reply without the name for a few seconds. |
 | "Sparky" (alone) | Chimes and listens for your next sentence. |
 | "Stop" (any time, even over its voice) | Stops talking or abandons what it is doing right now, and goes dormant until it hears its name. Background jobs carry on. |
-| *anything* while it talks | It pauses while you speak; if it was just a remark it carries on, a question replaces what it was doing. |
+| *anything* while it talks | It pauses while you speak; if it was just a remark it carries on, a question replaces what it was doing. With `barge_in = false` (a noisy room) it talks on: only "stop" or a sentence with its name cuts in. |
 | "Sparky, new session" / "start over" | Forgets this conversation, cancels all background jobs and starts fresh (it says "Done."). |
 | "That will be all" / "goodbye" | Ends the conversation. |
 | "Sparky, show yourself / go full screen / hide" | Controls the orb. |
+| "Sparky, start the radio" / "close the radio" | Puts [the radio](#the-radio) on screen, or takes it away. |
 | "Sparky, what did we talk about yesterday?" | Searches its archive of past conversations. |
 | "Sparky, install Bambu Studio" (anything slow) | Starts a background job, says so, and reports when it is done. |
 | "Sparky, what are you working on?" / "cancel the install" | Lists the running jobs / cancels one (or "cancel everything"). |
@@ -99,6 +100,7 @@ sparky set voice_speed 1.1                      # change a setting (saved)
 sparky quiet on | off | for 2h                  # stop listening entirely, for a while
 sparky set quiet_hours 22:00-07:00              # ...or every night
 sparky face show | full | hide | auto | away    # the orb
+sparky radio [play rock | next | stop | close]  # the on-screen radio
 sparky history list --date yesterday            # past conversations
 sparky job list | show 3 | cancel 3             # background jobs (also: start, answer)
 sparky train sparky stop                        # guided voice training
@@ -115,6 +117,18 @@ A shell extension draws it directly on the desktop, with no window, and clicks p
 - `sparky set face_color violet` (amber, cyan, violet, green, red, pink, white, or `"#ff8800"`),
   `face_idle_seconds`, and `face_renderer` (`gpu` shader, or `cairo` for machines without usable graphics).
   Details in [docs/configuration.md](docs/configuration.md) and [docs/architecture.md](docs/architecture.md).
+
+While it listens to you the orb turns into an ear, and while your words are being turned into text it
+becomes lines of writing.
+
+## The radio
+
+`sparky radio` (or ask for it) puts a retro car radio on the screen. You work it without touching anything: hold
+a fingertip over a button (presets, play and stop, tuning, volume, off) and the camera sees it; a mouse works
+too. It comes with internet stations from Sweden and SomaFM; set your own with `radio_stations`. By voice or
+from a terminal: `sparky radio play rock`, `next`, `prev`, `stop`, `volume up`, `place top-right`, `close`.
+It uses the same hand tracker as the virtual keyboard (`.venv-kbd`), and hands the camera over while the
+keyboard is up. The camera is on only while the set is visible, and its pictures are never stored.
 
 ## Quiet
 

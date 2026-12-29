@@ -47,6 +47,31 @@ def variants(audio, room, rng, count):
     return out
 
 
+def noises(seed=2, seconds=4):
+    """Made-up garage sounds that are never the word: hiss, road rumble, and clunks, clicks and squeaks, each from
+    near silence to loud. A room recording of a few seconds does not cover what a day brings."""
+    rng = np.random.default_rng(seed)
+    n = seconds * RATE
+    out = []
+    for level in (5, 30, 120, 400, 1200):
+        for _ in range(3):
+            hiss = rng.standard_normal(n)
+            rumble = np.cumsum(rng.standard_normal(n))
+            rumble -= np.convolve(rumble, np.ones(400) / 400, 'same')
+            rumble *= (1 + 0.6 * np.sin(2 * np.pi * rng.uniform(0.1, 0.6) * np.arange(n) / RATE)) / rumble.std()
+            clunks = rng.standard_normal(n) * 0.03
+            for _ in range(int(seconds * 1.5)):
+                m = int(rng.integers(400, 4000))
+                at = int(rng.integers(0, n - m))
+                t = np.arange(m)
+                pitch = rng.uniform(80, 3500) * (1 + rng.uniform(-0.2, 0.2) * t / m)
+                hit = rng.standard_normal(m) * rng.uniform(0, 1) + np.sin(2 * np.pi * pitch * t / RATE)
+                clunks[at:at + m] += hit * np.exp(-t / (m / 5)) * rng.uniform(1, 8)
+            for x in (hiss, rumble, clunks):
+                out.append(np.clip(x / np.sqrt(np.mean(x ** 2)) * level, -32768, 32767).astype(np.int16))
+    return out
+
+
 def examples(features, positives, negatives, room, seed=1, copies=24):
     """Turn recordings into (X, y) rows for the classifier."""
     rng = np.random.default_rng(seed)

@@ -41,12 +41,12 @@ GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
     spent = 0; frames = 0;
     return GLib.SOURCE_CONTINUE;
 });
-// Keys 1-7 switch state, p pulses, q quits.
-const names = ['idle', 'hearing', 'attentive', 'thinking', 'speaking', 'quiet', 'offline'];
+// Keys 1-8 switch state, p pulses, q quits.
+const names = ['idle', 'hearing', 'attentive', 'thinking', 'speaking', 'quiet', 'offline', 'processing'];
 const keys = new Gtk.EventControllerKey();
 keys.connect('key-pressed', (c, keyval) => {
     const name = Gdk.keyval_name(keyval);
-    if (name >= '1' && name <= '7') orb.setState(names[Number(name) - 1]);
+    if (name >= '1' && name <= '8') orb.setState(names[Number(name) - 1]);
     else if (name === 'p') orb.pulse();
     else if (name === 'q') loop.quit();
     return true;

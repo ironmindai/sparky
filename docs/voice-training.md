@@ -66,6 +66,6 @@ starts untrained, and everything you record stays on your machine.
 
 English words only (the feature network is language-agnostic, but the wake-word spelling list and the speech
 models are English). Two words are active, "sparky" and "stop": every extra word is another chance to fire by
-mistake, and an earlier version that also had "hang on" and "go on" was less predictable without being more useful. The detector threshold is fixed at 0.8 with two
+mistake, and an earlier version that also had "hang on" and "go on" was less predictable without being more useful. The detector threshold is fixed (0.95 for the name, which also learns made-up noises, and 0.8 for "stop") with two
 consecutive frames; measured false triggers on its own training audio were zero, but the long-run rate in your
 room is something only you can tell, which is what the mistake-keeping is for.

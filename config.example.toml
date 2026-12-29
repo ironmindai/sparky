@@ -30,7 +30,9 @@
 # always | question | never: when that window opens after a reply
 # followup = "always"
 
-# talking over Sparky interrupts it, no wake word needed
+# Talking over Sparky interrupts it, no wake word needed. false (for a noisy room): speech and 
+# noise neither pause nor stop it; only "stop" (or another stop command, not a mere "okay" or 
+# "thanks") and a sentence with its name cut in.
 # barge_in = true
 
 # Claude model alias; empty = Claude Code's default
@@ -53,6 +55,13 @@
 # matters when it is quiet. Higher ignores far-away voices; lower hears you from further away or 
 # when you speak softly.
 # min_loudness = 50   # restart to apply
+
+# A pause this long (milliseconds) ends what you are saying. Longer lets you take a breath 
+# mid-sentence; every reply then starts that much later.
+# end_silence_ms = 900
+
+# The longest you can talk in one go, in seconds; past it, what you have said so far is acted on.
+# max_talk_seconds = 60
 
 # The name and "stop" detectors trained from your recordings tend to misfire on near-silence, so a 
 # hit counts only if the sound it fired on was at least this loud (same scale as min_loudness). 
@@ -167,3 +176,15 @@
 # overlay is never told which keys were pressed. `sparky keyboard --peek` turns it on for one 
 # session.
 # keyboard_peek = false
+
+# The on-screen radio (`sparky radio`, worked by hand like the keyboard). Its stations, the first 
+# six on the preset buttons; empty means the built-in ones (sparky/radio.py). Each is { name = 
+# "...", url = "...", short = "button label", kind = "chill", say = "as spoken", dial = "105.1" }; 
+# name and url are required.
+# radio_stations = []
+
+# Seconds to hold a fingertip on a control of the radio to press it.
+# radio_dwell = 0.8
+
+# How wide the radio is on screen, in pixels (it is half as tall).
+# radio_size = 780

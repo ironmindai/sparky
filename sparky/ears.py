@@ -15,6 +15,13 @@ import time
 RATE = 16000
 FRAME_MS = 30
 FRAME_BYTES = RATE * FRAME_MS // 1000 * 2
+# This long without speech and he has probably finished: the face shows "processing" while the segmenter
+# waits out the rest of its end silence and the words are transcribed.
+PAUSE_FRAMES = 500 // FRAME_MS
+# Listening for "stop" while Sparky talks (see Ears._watch_for_stop), all in frames.
+STOP_AFTER_HIT = (8, 20)    # after the detector fires: read the words 240 ms later, and once more 600 ms after that
+STOP_EVERY = 20             # without a hit, read them every 600 ms for as long as someone is talking
+STOP_WINDOW = 50            # how much is read each time (1.5 s)
 
 # Things Whisper invents from noise or silence.
 HALLUCINATIONS = {'', 'you', 'thank you', 'thanks', 'thanks for watching', 'bye', 'okay', 'so',
@@ -40,6 +47,14 @@ def loudness(frames, seconds=1.0, percentile=85):
         samples = array.array('h', frame)
         levels.append((sum(s * s for s in samples) / len(samples)) ** 0.5)
     return sorted(levels)[len(levels) * percentile // 100] if levels else 0.0
+
+
+def gated(frames, floor=0.1, hang=8):
+    """The frames with everything far quieter than the loudest of them turned to silence. What is left of
+    Sparky's own voice after echo cancelling sits well below a person, but is still words to Whisper."""
+    levels = [loudness([f]) for f in frames]
+    limit = floor * max(levels, default=0)
+    return b''.join(f if max(levels[max(0, i - hang):i + hang + 1]) >= limit else bytes(len(f)) for i, f in enumerate(frames))
 
 
 def find_handy_parakeet():
@@ -130,10 +145,17 @@ class Ears(threading.Thread):
     def __init__(self, on_utterance, on_hearing=lambda on: None, model='small.en', device='auto',
                  hint=None, is_speaking=lambda: False, mic_target='sparky_mic',
                  on_partial=None, early='auto', wake_heads=None, on_wake=None, on_level=None, skip_check=None,
-                 detector_min_loudness=200, **segmenter):
+                 detector_min_loudness=200, on_processing=lambda on: None,
+                 stop_wanted=lambda: False, on_stop_words=None, **segmenter):
         super().__init__(daemon=True, name='ears')
         self.on_utterance = on_utterance
         self.on_hearing = on_hearing
+        self.on_processing = on_processing
+        self.processing = False
+        # True while only a stop may cut in on Sparky's speech: then short pieces are read as they are spoken.
+        self.stop_wanted, self.on_stop_words = stop_wanted, on_stop_words
+        self.stop_due = []               # frames left until each read that a "stop" detector hit asked for
+        self.stop_wait = 0               # frames until the next read without a hit
         self.model_name, self.device = model, device
         self.parakeet = False            # set once Parakeet has actually loaded
         self.hint = hint
@@ -292,6 +314,16 @@ class Ears(threading.Thread):
                     '--format', 's16', '--raw', '-']
         return ['arecord', '-q', '-t', 'raw', '-f', 'S16_LE', '-r', str(RATE), '-c', '1']
 
+    def _set_processing(self, on):
+        if on != self.processing:
+            self.processing = on
+            self.on_processing(on)
+
+    def _will_transcribe(self):
+        """False only for idle room talk that sounded nothing like the name: not worth the CPU."""
+        return not (self.detector and 'sparky' in self.detector.heads and self.skip_check
+                    and self.name_peak < 0.3 and self.skip_check())
+
     def _detector_hit(self, word, score):
         """Pass a detector hit on, unless the sound it fired on was near-silence."""
         if self.detector_min_loudness:
@@ -300,7 +332,38 @@ class Ears(threading.Thread):
                 print(f'{word} detector fired ({score:.2f}) on quiet sound '
                       f'(level {int(level)} < {self.detector_min_loudness:g}); ignored', flush=True)
                 return
+        if word == 'stop' and self.on_stop_words and self.stop_wanted():
+            self.stop_due = list(STOP_AFTER_HIT[:1]) + [sum(STOP_AFTER_HIT)]
         self.on_wake(word, score, b''.join(self.ring))
+
+    def _watch_for_stop(self, talking):
+        """Sparky is speaking and speech may not pause it, so a "stop" has to be read while it is still being
+        said: the utterance it is part of may run on until Sparky has finished. Reads the last 1.5 s when the
+        "stop" detector fired, and every 600 ms while someone talks, in case the detector missed it."""
+        if not (self.on_stop_words and self.stop_wanted()):
+            self.stop_due, self.stop_wait = [], 0
+            return
+        self.stop_due = [n - 1 for n in self.stop_due]
+        hit = bool(self.stop_due) and self.stop_due[0] <= 0
+        if hit:
+            self.stop_due.pop(0)
+        self.stop_wait = self.stop_wait + 1 if talking else 0
+        if not hit and (self.stop_wait < STOP_EVERY or self.stop_due):
+            return
+        self.stop_wait = 0
+        frames = list(self.ring)[-STOP_WINDOW:]
+        if not hit and loudness(frames) < self.detector_min_loudness:
+            return
+        # Read as it came, and again with the quiet parts cut out: each catches what the other misses. Half a
+        # second of silence goes after it, as a word cut off at the very end is often not recognised.
+        for audio in (b''.join(frames), gated(frames)):
+            try:
+                text = self.transcribe(audio + bytes(RATE), fast=True)
+            except Exception as e:  # noqa: BLE001
+                print('stop transcribe error:', e, flush=True)
+                return
+            if text:
+                self.on_stop_words(text, hit)
 
     def _listen(self, mic, seg):
         was_active = False
@@ -327,11 +390,13 @@ class Ears(threading.Thread):
                 if was_active:
                     seg.reset()
                     was_active = False
+                    self._set_processing(False)
                     self.on_hearing(False)
                 continue
             loud = (sorted(seg.levels)[len(seg.levels) // 2] if seg.levels else 0.0, seg.onset_limit)
             pcm = seg.push(frame, self.is_speaking())
             finished = was_active and not seg.active
+            self._watch_for_stop(seg.active)
             # 0.9 s and 1.8 s into an utterance, take an early look at it.
             if peek and seg.active and len(seg.voiced) in (40, 70):
                 try:
@@ -339,17 +404,20 @@ class Ears(threading.Thread):
                 except Exception as e:  # noqa: BLE001
                     print('early transcribe error:', e, flush=True)
             if seg.active and not was_active:
+                self.processing = False      # the daemon clears its own flag when speech starts
                 self.on_hearing(True)
+            if seg.active:
+                self._set_processing(seg.silence >= PAUSE_FRAMES and self._will_transcribe())
             if not seg.active and not finished:
                 self.name_peak = 0.0        # between utterances; the finished one still needs its peak below
             was_active = seg.active
             if finished:
                 text, started = '', time.monotonic()
-                if (pcm and self.detector and 'sparky' in self.detector.heads and self.skip_check
-                        and self.name_peak < 0.3 and self.skip_check()):
+                if pcm and not self._will_transcribe():
                     pcm = None      # nothing like the name was heard and nothing is expected: do not spend CPU on it
                     self.skipped += 1
                 self.name_peak = 0.0
+                self._set_processing(bool(pcm))
                 if pcm:
                     try:
                         text = self.transcribe(pcm)
@@ -360,3 +428,4 @@ class Ears(threading.Thread):
                 self.on_hearing(False)
                 self.on_utterance(text, len(pcm or b'') / 2 / RATE, time.monotonic() - started,
                                   {'level': round(loud[0]), 'gate': round(loud[1]), 'finished': started})
+                self.processing = False      # the utterance handler clears the daemon's flag

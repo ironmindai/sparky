@@ -20,6 +20,8 @@ That line is all the assistant ever learns.
 """
 import argparse
 import asyncio
+import errno
+import fcntl
 import glob
 import json
 import os
@@ -32,6 +34,8 @@ from sparky.kbdlayout import Engine, index_extended, to_keyboard, to_keyboard_fr
 from sparky.kbdplace import PLACES, choose
 
 SOCKET = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-kbd.sock')
+# Locked while the keyboard runs: the on-screen radio (sparky/radioapp.py) then lets go of the camera and hides.
+CAMERA_CLAIM = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-camera.lock')
 MODEL = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'),
                      'sparky', 'models', 'hand_landmarker.task')
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,6 +46,8 @@ STALE = 0.15            # a camera reading older than this no longer counts as a
 
 RGB = {'device': '/dev/video0', 'options': {'video_size': '640x480', 'input_format': 'mjpeg', 'framerate': '30'}}
 IR = {'device': '/dev/video2', 'options': {'video_size': '640x360', 'framerate': '30'}}     # a grey infrared camera
+STILL = 2.0             # mean change (0..255) between two small copies of the picture under which nothing moved
+STILL_LOOK = 1.0        # ... and even then a hand is searched for this often (seconds)
 DARK = 22               # mean brightness (0..255) of the colour picture under which the infrared camera is used
 
 
@@ -66,15 +72,49 @@ def v4l2_set(device, control, value):
         return None
 
 
+def claim_camera(path=CAMERA_CLAIM):
+    """Ask whoever else has the camera to let go. Held until the returned file is closed or the process ends."""
+    f = open(path, 'a')
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def camera_claimed(path=CAMERA_CLAIM):
+    """Does a keyboard hold the camera right now?"""
+    with open(path, 'a') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False        # closing the file releases our probe
+
+
+def open_camera(av, cfg, patience=3.0):
+    """Open it, giving another user of it (the radio's hand tracker) a moment to close it."""
+    give_up = time.monotonic() + patience
+    while True:
+        try:
+            return av.open(cfg['device'], format='v4l2', options=cfg['options'])
+        except OSError as e:
+            if e.errno != errno.EBUSY or time.monotonic() > give_up:
+                raise
+            time.sleep(0.1)
+
+
 class Camera(threading.Thread):
     """Reads the webcam and keeps the latest index-fingertip positions (keyboard units).
 
     `source` is rgb, ir or auto: auto starts with the colour camera and moves to the infrared one if the
     room is too dark for it to see a hand (the infrared camera sees in the dark, at 15 pictures a second)."""
 
-    def __init__(self, source='auto'):
+    def __init__(self, source='auto', every=1, idle_every=3, hands=2, rest_when_still=False, sparse=False):
         super().__init__(daemon=True)
         self.source = source
+        self.every = every                  # with a hand in view, look at every this-many-th picture
+        self.idle_every = idle_every        # ... and without one
+        self.hands = hands                  # how many to follow (with 2, one hand in view still pays for the search)
+        self.rest_when_still = rest_when_still      # no hand and nothing moving: do not search, but for now and then
+        self.sparse = sparse                # decode only the pictures looked at (every one stands alone: MJPEG, raw)
         self.used = None
         self.delegate = None
         self.points, self.skels, self.stamp, self.fps, self.error = [], [], 0.0, 0.0, None
@@ -100,7 +140,7 @@ class Camera(threading.Thread):
             def make(delegate):
                 return vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
                     base_options=mpt.BaseOptions(model_asset_path=MODEL, delegate=delegate),
-                    running_mode=vision.RunningMode.VIDEO, num_hands=2,
+                    running_mode=vision.RunningMode.VIDEO, num_hands=self.hands,
                     min_hand_detection_confidence=0.6, min_hand_presence_confidence=0.6,
                     min_tracking_confidence=0.5))
             if not os.environ.get('SPARKY_KBD_CPU') and not intel_graphics_only():
@@ -120,12 +160,15 @@ class Camera(threading.Thread):
         while not self.stop.is_set():
             cfg = IR if kind == 'ir' else RGB
             old = v4l2_set(cfg['device'], 'exposure_dynamic_framerate', 0) if kind == 'rgb' else None
-            cam = av.open(cfg['device'], format='v4l2', options=cfg['options'])
+            cam = open_camera(av, cfg)
             self.used = kind
             n, t0, last_ms, dark, seen = 0, time.monotonic(), 0, [], 0.0
-            switch = False
+            switch, looked, before = False, 0.0, None
             try:
-                for frame in cam.decode(video=0):
+                if self.sparse:
+                    cam.streams.video[0].codec_context.thread_count = 1     # no pictures held back in the decoder
+                # packets or decoded pictures: both carry the time the camera took them
+                for frame in cam.demux(video=0) if self.sparse else cam.decode(video=0):
                     if self.stop.is_set():
                         break
                     # A picture that is already old is dropped, not processed: stay on the present, never a queue.
@@ -133,18 +176,34 @@ class Camera(threading.Thread):
                     if 0.07 < age < 5.0:
                         n += 1
                         continue
+                    # With no hand in view the palm search is the expensive part: look only now and then until
+                    # one appears. Pictures not looked at are not even converted.
+                    measuring = kind == 'rgb' and self.source == 'auto' and n < 12
+                    idle = time.monotonic() - seen > 0.8
+                    stride = self.idle_every if idle else self.every
+                    if not measuring and (n + 1) % stride:
+                        n += 1
+                        continue
+                    if self.sparse:
+                        decoded = frame.decode()
+                        if not decoded:
+                            continue
+                        frame = decoded[0]
                     rgb = frame.to_ndarray(format='rgb24')
-                    if kind == 'rgb' and self.source == 'auto' and n < 12:
+                    if measuring:
                         dark.append(rgb.mean())
                         if n == 11 and sum(dark[4:]) / len(dark[4:]) < DARK:
                             switch = True
                             break
-                    # With no hand in view the palm search is the expensive part: look every third picture
-                    # until one appears, then track every picture.
-                    idle = time.monotonic() - seen > 0.8
                     n += 1
-                    if idle and n % 3:
+                    if n % stride:
                         continue
+                    if self.rest_when_still and idle:
+                        small = rgb[::16, ::16, 1].astype('int16')
+                        now = time.monotonic()
+                        if before is not None and now - looked < STILL_LOOK and abs(small - before).mean() < STILL:
+                            continue
+                        before, looked = small, now
                     ms = max(int(time.monotonic() * 1000), last_ms + 1)
                     last_ms = ms
                     res = lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ms)
@@ -398,6 +457,7 @@ async def main():
     ap.add_argument('--place', choices=['auto', *PLACES], default='auto',
                     help='where on the screen; auto: clear of the text field or window being typed into')
     args = ap.parse_args()
+    claim = None if args.sim else claim_camera()        # noqa: F841 - held for as long as we run
     problem = preflight(args.sim, args.camera)
     injector = None
     if not problem and not args.no_type:

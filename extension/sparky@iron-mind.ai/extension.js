@@ -26,6 +26,7 @@ const LOOK = {
     idle: ['audio-input-microphone-symbolic', 'Sparky'],
     hearing: ['microphone-sensitivity-high-symbolic', 'Sparky'],
     attentive: ['microphone-sensitivity-high-symbolic', 'listening'],
+    processing: ['content-loading-symbolic', 'Sparky'],
     thinking: ['content-loading-symbolic', 'thinking…'],
     speaking: ['audio-speakers-symbolic', 'speaking'],
     quiet: ['weather-clear-night-symbolic', 'Quiet'],
@@ -533,7 +534,7 @@ class FaceController {
 
     setState(state) {
         this._state = state;
-        const active = ['hearing', 'attentive', 'thinking', 'speaking'].includes(state);
+        const active = ['hearing', 'processing', 'attentive', 'thinking', 'speaking'].includes(state);
         if (this._engagedTimer) {
             GLib.source_remove(this._engagedTimer);
             this._engagedTimer = null;

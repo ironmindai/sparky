@@ -18,12 +18,14 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `stop_words` | `["stop", "stop it", "stop that", "stop talking", "cancel", "abort", "quiet", "be quiet", "silence", "shush", "shut up", "enough", "that's enough", "never mind", "nevermind", "forget it", "okay", "ok", "alright", "all right", "thanks", "thank you", "okay thanks", "ok thanks", "okay thank you", "got it", "okay stop", "ok stop"]` |  | Said on their own (with or without the name), these silence Sparky and drop what it was doing. Trailing "please", "a second" etc. are ignored. |
 | `hold_words` | `[]` |  | Like stop words, but Sparky then listens for what you say next. Words that pause Sparky and keep listening for what you say next. Empty by default: a short remark over Sparky already pauses it for noise_hold_seconds, and "stop" ends it. |
 | `followup` | `"always"` |  | always / question / never: when that window opens after a reply |
-| `barge_in` | `true` |  | talking over Sparky interrupts it, no wake word needed |
+| `barge_in` | `true` |  | Talking over Sparky interrupts it, no wake word needed. false (for a noisy room): speech and noise neither pause nor stop it; only "stop" (or another stop command, not a mere "okay" or "thanks") and a sentence with its name cut in. |
 | `model` | `""` | yes | Claude model alias; empty = Claude Code's default |
 | `effort` | `""` | yes | low / medium / high; empty = Claude Code's setting |
 | `autocompact_tokens` | `200000` | yes | Compact Sparky's own session by itself once its context passes this many tokens (at least 100000; 0 = Claude Code's default). Passed to Sparky's Claude process only: your other Claude Code use is never touched. |
 | `chrome` | `true` | yes | Browser tools (Claude in Chrome): web pages are read and driven directly instead of by screenshot and pixel clicks. |
 | `min_loudness` | `50` | yes | The quietest voice it will notice, on a scale where normal speech is about 1500 and a whisper about 80. In a noisy room the bar rises by itself (2.2 times the background), so this only matters when it is quiet. Higher ignores far-away voices; lower hears you from further away or when you speak softly. |
+| `end_silence_ms` | `900` |  | A pause this long (milliseconds) ends what you are saying. Longer lets you take a breath mid-sentence; every reply then starts that much later. |
+| `max_talk_seconds` | `60` |  | The longest you can talk in one go, in seconds; past it, what you have said so far is acted on. |
 | `detector_min_loudness` | `200` | yes | The name and "stop" detectors trained from your recordings tend to misfire on near-silence, so a hit counts only if the sound it fired on was at least this loud (same scale as min_loudness). Quieter speech is still listened to and understood from its words. 0 turns this off. |
 | `wake_model` | `true` | yes | Use the name detector trained from your recordings (sparky train sparky) when it exists. |
 | `face` | `"auto"` |  | The face on the desktop (drawn by the extension): auto / companion / ambient / hidden. auto = a small orb in the bottom-right corner while Sparky is engaged, the whole screen after face_idle_seconds without you touching the machine, nothing otherwise. |
@@ -56,3 +58,6 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `keyboard_camera` | `"auto"` |  | Which camera tracks the hand: auto (the colour one, or the infrared one when the room is dark), rgb or ir. |
 | `keyboard_seconds` | `100` |  | It gives up after this many seconds, however far you got. |
 | `keyboard_peek` | `false` |  | Show each character for a moment as it is typed. Off: only a dot per character appears, and the overlay is never told which keys were pressed. `sparky keyboard --peek` turns it on for one session. |
+| `radio_stations` | `[]` |  | The on-screen radio (`sparky radio`, worked by hand like the keyboard). Its stations, the first six on the preset buttons; empty means the built-in ones (sparky/radio.py). Each is { name = "...", url = "...", short = "button label", kind = "chill", say = "as spoken", dial = "105.1" }; name and url are required. |
+| `radio_dwell` | `0.8` |  | Seconds to hold a fingertip on a control of the radio to press it. |
+| `radio_size` | `780` |  | How wide the radio is on screen, in pixels (it is half as tall). |

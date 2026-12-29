@@ -54,6 +54,8 @@ def for_the_user_only(args):
     """Commands a background worker may not run: they speak, listen, change settings or command jobs."""
     if args.cmd == 'job':
         return args.what in ('start', 'answer', 'cancel')
+    if args.cmd == 'radio':                 # it makes sound and uses the camera
+        return args.action not in ('list', 'status')
     return args.cmd in ('say', 'ask', 'hear', 'reset', 'quiet', 'set', 'train', 'keyboard')
 
 
@@ -92,6 +94,15 @@ def keyboard(s, f, args):
             print(e['text'])
             return 0 if e['ok'] else 1
     sys.exit('sparky: the daemon closed the connection')
+
+
+def radio(args):
+    """The on-screen radio is its own process (sparky/radio.py), so this works without the voice service."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    from sparky import radio as r
+    code, text = r.client(args.action or 'open', ' '.join(args.what), args.place)
+    print(text)
+    return code
 
 
 def train(words):
@@ -224,6 +235,12 @@ def main():
     a.add_argument('--close', action='store_true', help='close the keyboard if it is up')
     a.add_argument('--place', choices=['auto', 'top', 'bottom', 'left', 'right', 'middle'], default='auto',
                    help='where on the screen (auto: clear of what is being typed into)')
+    a = sub.add_parser('radio', help='the on-screen radio, worked by hand or from here; returns at once',
+                       description='open (default) | play [STATION] | stop | toggle | next | prev | station NAME | '
+                                   'volume up|down|0-100 | place PLACE | list | status | close')
+    a.add_argument('action', nargs='?', help='what to do (default: put it on screen and play)')
+    a.add_argument('what', nargs='*', help='a station (number, name or kind), a volume or a place')
+    a.add_argument('--place', help='top-left, top-right, bottom-left, bottom-right, middle, top or bottom')
     sub.add_parser('doctor', help='check that everything Sparky needs is installed and working')
     a = sub.add_parser('face', help='the orb on the desktop: show (small, bottom right), full (whole screen), hide, auto, away (get out of the way)')
     a.add_argument('mode', choices=['show', 'full', 'hide', 'auto', 'away'])
@@ -267,6 +284,8 @@ def main():
         return train(extra)
     if args.cmd == 'history':
         return history(args)
+    if args.cmd == 'radio':
+        return radio(args)
     s, f = connect()
     status = json.loads(f.readline())
     if args.cmd == 'status':
