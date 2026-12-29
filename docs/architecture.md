@@ -123,6 +123,10 @@ for 0.7 seconds (`keyboard_dwell`) and the ring of sparks around it fills up; at
   RemoteDesktop) and straight into the focused window. The overlay socket carries a count of characters, not which;
   the only thing the daemon ever learns is how it ended, for example `done: 14 characters typed, Enter pressed`.
   Background workers may not run it, and the brain's instructions forbid reading the field back.
+- **Place.** The board is opaque, so where it goes matters: `sparky keyboard --place top|bottom|left|right|middle|auto`.
+  `desk/target.py` reports the focused window and the line with the text cursor (AT-SPI), and `sparky/kbdplace.py`
+  picks a box clear of them, shrinking the keyboard if needed (`auto`, the default, also picks the side; with nothing
+  to avoid it is the bottom). Only the drawing moves: fingertips are tracked in keyboard units.
 - **It does not hold the assistant.** `sparky keyboard` starts the tracker and returns at once, so the brain says "go ahead"
   and ends its turn and stays available while you type. `--report` makes the daemon tell the brain how it ended, as a
   `[keyboard report]` message delivered at a gap like a job report; without it nobody is told. `--wait` blocks until it
@@ -133,7 +137,7 @@ for 0.7 seconds (`keyboard_dwell`) and the ring of sparks around it fills up; at
   extended, which removes most false fingertips.
 - **Overlay.** Drawn like the orb, on the graphics chip: `keyboard-gpu.js` is one fragment shader (the outline of the key in
   focus filling toward the press, the fingertip, ripples, the detected hands as a skeleton); `keyboard-labels.js` puts one
-  native shell text label on each key. Nothing is drawn while idle but the letters. `keyboard.js` holds the eased state
+  native shell text label on each key, on a solid board of key tiles. `keyboard.js` holds the eased state
   and a Cairo drawing that is used only if the shader cannot be built (and by `tools/kbd-lab.js` and `tools/kbd-render.js`).
   The shell shows it whenever `$XDG_RUNTIME_DIR/sparky-kbd.sock` exists. It is not clickable, so it never takes the focus
   from the field.

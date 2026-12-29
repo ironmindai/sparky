@@ -1,5 +1,8 @@
+import os
+import re
 import unittest
 
+from sparky import kbdplace
 from sparky.kbd import Keyboard
 from sparky.kbdlayout import Action, Engine, OneEuro, build_layout, index_extended, to_keyboard
 
@@ -256,6 +259,72 @@ class Fake:
         self.sent.append((kind, value))
 
 
+class Placement(unittest.TestCase):
+    SCREEN = (0, 0, 1920, 1080)
+
+    def assertOnScreen(self, box, monitor=SCREEN):
+        x, y, w, h = box
+        mx, my, mw, mh = monitor
+        self.assertTrue(mx <= x and my + kbdplace.TOP_BAR <= y and x + w <= mx + mw and y + h <= my + mh, box)
+        self.assertAlmostEqual(h, kbdplace.height(w), delta=1)
+
+    def test_every_place_is_on_screen_on_any_screen(self):
+        for monitor in (self.SCREEN, (1920, 0, 1366, 768), (0, 0, 3840, 2160), (0, 0, 1080, 1920)):
+            for place in kbdplace.PLACES:
+                got, box = kbdplace.choose(place, monitor)
+                self.assertEqual(got, place)
+                self.assertOnScreen(box, monitor)
+
+    def test_the_places_are_where_they_say(self):
+        box = {p: kbdplace.choose(p, self.SCREEN)[1] for p in kbdplace.PLACES}
+        self.assertEqual(box['top'][1], kbdplace.TOP_BAR)
+        self.assertEqual(box['bottom'][1] + box['bottom'][3], 1080 - kbdplace.BOTTOM)
+        self.assertEqual(box['left'][0], kbdplace.EDGE)
+        self.assertEqual(box['right'][0] + box['right'][2], 1920 - kbdplace.EDGE)
+        self.assertAlmostEqual(box['middle'][0] + box['middle'][2] / 2, 960, delta=1)
+        self.assertLess(box['left'][2], box['bottom'][2])
+
+    def test_auto_stays_clear_of_the_text_field(self):
+        for field in ((600, 120, 700, 40), (600, 960, 700, 40), (600, 520, 700, 40), (40, 500, 300, 40),
+                      (1500, 1000, 400, 40)):
+            place, box = kbdplace.choose('auto', self.SCREEN, window=(0, 32, 1920, 1048), field=field)
+            self.assertEqual(kbdplace.overlap(field, box), 0, (field, place, box))
+            self.assertOnScreen(box)
+
+    def test_auto_picks_the_far_side_of_the_screen(self):
+        self.assertEqual(kbdplace.choose('auto', self.SCREEN, field=(600, 150, 700, 40))[0], 'bottom')
+        self.assertEqual(kbdplace.choose('auto', self.SCREEN, field=(600, 950, 700, 40))[0], 'top')
+
+    def test_auto_shrinks_to_clear_a_small_window(self):
+        window = (643, 300, 700, 520)
+        _, box = kbdplace.choose('auto', self.SCREEN, window=window, field=(643, 350, 700, 60))
+        self.assertEqual(kbdplace.overlap((643, 350, 700, 60), box), 0)
+        self.assertGreaterEqual(box[2], kbdplace.MIN_WIDTH)
+        _, box = kbdplace.choose('auto', self.SCREEN, window=(700, 330, 520, 420))
+        self.assertEqual(kbdplace.overlap((700, 330, 520, 420), box), 0)
+
+    def test_a_named_place_shrinks_but_does_not_move(self):
+        field = (600, 600, 700, 40)
+        place, box = kbdplace.choose('bottom', self.SCREEN, field=field)
+        self.assertEqual(place, 'bottom')
+        self.assertEqual(kbdplace.overlap(field, box), 0)
+        self.assertLess(box[2], kbdplace.full_width('bottom', self.SCREEN))
+
+    def test_with_nothing_to_go_by_it_is_the_bottom(self):
+        for window in (None, (0, 32, 1920, 1048)):
+            self.assertEqual(kbdplace.choose('auto', self.SCREEN, window=window)[0], 'bottom')
+        self.assertEqual(kbdplace.choose('auto', self.SCREEN, field=(0, 32, 1920, 1048))[0], 'bottom')
+
+    def test_the_overlay_has_the_same_shape(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, 'extension', 'sparky@iron-mind.ai', 'keyboard.js')) as f:
+            js = f.read()
+        for name in ('PAD', 'BAND'):
+            value = float(re.search(rf'export const {name} = ([\d.]+);', js).group(1))
+            self.assertEqual(value, getattr(kbdplace, name))
+        self.assertAlmostEqual(build_layout()[1], kbdplace.ASPECT)
+
+
 class Secrecy(unittest.TestCase):
     def test_keys_go_to_the_relay_and_the_summary_has_only_counts(self):
         relay = Fake()
@@ -265,8 +334,7 @@ class Secrecy(unittest.TestCase):
         kb.engine.typed = 2
         self.assertEqual(relay.sent, [('T', 'h'), ('T', 'U'), ('K', 'enter')])
         summary = kb.summary()
-        self.assertEqual(summary, {'result': 'done', 'characters': 2, 'enter': True})
-        self.assertNotIn('h', str(summary).replace('characters', '').replace('enter', '').replace('result', '').replace('done', '').replace('True', ''))
+        self.assertEqual(summary, {'result': 'done', 'characters': 2, 'enter': True, 'place': 'bottom'})
 
     def test_a_broken_relay_ends_it_as_an_error(self):
         class Broken:

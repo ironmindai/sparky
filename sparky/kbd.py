@@ -1,13 +1,14 @@
 """The virtual keyboard: a hand-tracked, dwell-to-press on-screen keyboard for when there is no
 keyboard or mouse to reach for, and for secrets that must not be spoken or shown to the assistant.
 
-    .venv-kbd/bin/python -m sparky.kbd [--json] [--sim] [--no-type] [--seconds N]
+    .venv-kbd/bin/python -m sparky.kbd [--json] [--sim] [--no-type] [--seconds N] [--place auto|top|bottom|left|right|middle]
 
 It is its own process, away from the voice daemon: it owns the camera for as long as the keyboard is
 up, and a crash in the hand tracker cannot take the listening down. It serves the overlay (the shell
 extension, or tools/kbd-lab.js) on $XDG_RUNTIME_DIR/sparky-kbd.sock, one JSON object per line:
 
-    -> {"type": "layout", ...}                  once, on connect: the keys and their boxes
+    -> {"type": "layout", ...}                  once, on connect: the keys and their boxes, the place on screen
+                                                ("place", and "box": [x, y, w, h] when the screen is known)
     -> {"type": "frame", "tips": [...], ...}    about 30 a second: fingertips, the key in focus, the dwell progress
     -> {"type": "end", "reason": "done|cancel|timeout"}
     <- {"tips": [[x, y]]}                       --sim only: fingertips in keyboard units, instead of the camera
@@ -19,6 +20,7 @@ That line is all the assistant ever learns.
 """
 import argparse
 import asyncio
+import glob
 import json
 import os
 import subprocess
@@ -27,6 +29,7 @@ import threading
 import time
 
 from sparky.kbdlayout import Engine, index_extended, to_keyboard, to_keyboard_free
+from sparky.kbdplace import PLACES, choose
 
 SOCKET = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-kbd.sock')
 MODEL = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'),
@@ -40,6 +43,16 @@ STALE = 0.15            # a camera reading older than this no longer counts as a
 RGB = {'device': '/dev/video0', 'options': {'video_size': '640x480', 'input_format': 'mjpeg', 'framerate': '30'}}
 IR = {'device': '/dev/video2', 'options': {'video_size': '640x360', 'framerate': '30'}}     # a grey infrared camera
 DARK = 22               # mean brightness (0..255) of the colour picture under which the infrared camera is used
+
+
+def intel_graphics_only(root='/sys/class/drm'):
+    """True when every graphics chip is Intel: hand tracking measured slower there than on the processor
+    (UHD 630: 50 ms a picture against 22 ms), and it competes with the drawing of the keyboard."""
+    vendors = set()
+    for path in glob.glob(f'{root}/card*/device/vendor'):
+        with open(path) as f:
+            vendors.add(f.read().strip())
+    return vendors == {'0x8086'}
 
 
 def v4l2_set(device, control, value):
@@ -90,7 +103,7 @@ class Camera(threading.Thread):
                     running_mode=vision.RunningMode.VIDEO, num_hands=2,
                     min_hand_detection_confidence=0.6, min_hand_presence_confidence=0.6,
                     min_tracking_confidence=0.5))
-            if not os.environ.get('SPARKY_KBD_CPU'):
+            if not os.environ.get('SPARKY_KBD_CPU') and not intel_graphics_only():
                 try:
                     lm = make(mpt.BaseOptions.Delegate.GPU)
                     self.delegate = 'gpu'
@@ -196,6 +209,29 @@ class Injector:
             self.proc.kill()
 
 
+def typing_target():
+    """The screen, the focused window and the text cursor (desk/target.py, on the system Python), or None."""
+    try:
+        out = subprocess.run(['/usr/bin/python3', '-m', 'desk.target'], cwd=ROOT, capture_output=True, text=True,
+                             timeout=4).stdout
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode() if isinstance(e.stdout, bytes) else e.stdout
+    except OSError:
+        return None
+    try:
+        return json.loads((out or '').strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+
+
+def placement(place):
+    """(place, box or None). Without the screen's geometry the overlay anchors the named place itself."""
+    seen = typing_target()
+    if not seen:
+        return ('bottom' if place == 'auto' else place), None
+    return choose(place, seen['monitor'], seen.get('window'), seen.get('field'))
+
+
 def preflight(sim, camera):
     """Why it cannot run, in words for the person, or None."""
     if sim:
@@ -216,7 +252,9 @@ def preflight(sim, camera):
 
 
 class Keyboard:
-    def __init__(self, sim=False, camera='auto', seconds=100, dwell=0.7, injector=None, peek=False):
+    def __init__(self, sim=False, camera='auto', seconds=100, dwell=0.7, injector=None, peek=False,
+                 place='bottom', box=None):
+        self.place, self.box = place, box
         self.engine = Engine(dwell=dwell)
         self.sim = sim
         self.camera = None if sim else Camera(camera)
@@ -234,7 +272,10 @@ class Keyboard:
     async def serve(self, reader, writer):
         self.clients.add(writer)
         try:
-            writer.write((json.dumps(self.engine.header()) + '\n').encode())
+            header = {**self.engine.header(), 'place': self.place}
+            if self.box:
+                header['box'] = list(self.box)
+            writer.write((json.dumps(header) + '\n').encode())
             while line := await reader.readline():
                 try:
                     msg = json.loads(line)
@@ -287,7 +328,7 @@ class Keyboard:
         return char if self.peek and char and now - at < 0.9 else None
 
     def summary(self):
-        r = {'result': self.reason, 'characters': self.engine.typed, 'enter': self.enters > 0}
+        r = {'result': self.reason, 'characters': self.engine.typed, 'enter': self.enters > 0, 'place': self.place}
         if self.failure:
             r['reason'] = self.failure
         return r
@@ -354,6 +395,8 @@ async def main():
                     help='auto: the colour camera, or the infrared one when the room is dark')
     ap.add_argument('--seconds', type=float, default=100, help='give up after this long')
     ap.add_argument('--dwell', type=float, default=0.7, help='seconds to hold a fingertip on a key')
+    ap.add_argument('--place', choices=['auto', *PLACES], default='auto',
+                    help='where on the screen; auto: clear of the text field or window being typed into')
     args = ap.parse_args()
     problem = preflight(args.sim, args.camera)
     injector = None
@@ -365,7 +408,9 @@ async def main():
     if problem:
         finish(args, {'result': 'error', 'reason': problem})
         return 1
-    kb = Keyboard(sim=args.sim, camera=args.camera, seconds=args.seconds, dwell=args.dwell, injector=injector, peek=args.peek)
+    place, box = placement(args.place)
+    kb = Keyboard(sim=args.sim, camera=args.camera, seconds=args.seconds, dwell=args.dwell, injector=injector,
+                  peek=args.peek, place=place, box=box)
     if os.path.exists(SOCKET):
         os.unlink(SOCKET)
     server = await asyncio.start_unix_server(kb.serve, SOCKET)

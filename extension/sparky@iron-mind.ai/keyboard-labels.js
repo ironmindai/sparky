@@ -1,11 +1,12 @@
 // The key letters of the virtual keyboard, as native shell text: one label per key, composited by the graphics
 // chip like any other actor. The shader paints everything that moves (outline, countdown, fingertip, hands);
 // text is what a shader cannot do, and the shell already renders text, so there is no drawing code here.
-// A letter is always fully opaque (focus shows as a whiter colour, shift and caps as green), and a CSS shadow keeps a letter readable over a bright
-// window with nothing behind it.
+// A letter is always fully opaque (focus warms to amber, shift and caps as green), on the shader's solid board.
 
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
+
+import {keysBox} from './keyboard.js';
 
 const AMBER = [255, 178, 84];
 const GREEN = [104, 232, 166];
@@ -32,7 +33,7 @@ export class KeyLabels {
         this.box.set({x, y, width: w, height: h});
         for (const it of this.items)
             it.bin.destroy();
-        const kh = w / view.aspect, top = h - kh, U = kh * view.keys[0].h;
+        const {x: left, y: top, w: kw, h: kh} = keysBox(w, view.aspect), U = kh * view.keys[0].h;
         this.U = U;
         this.top = top;
         this.w = w;
@@ -40,12 +41,11 @@ export class KeyLabels {
             const label = new St.Label({text: ''});
             const bin = new St.Bin({
                 reactive: false, child: label, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
-                x: Math.round(k.x * w), y: Math.round(top + k.y * kh), width: Math.round(k.w * w), height: Math.round(k.h * kh),
+                x: Math.round(left + k.x * kw), y: Math.round(top + k.y * kh), width: Math.round(k.w * kw), height: Math.round(k.h * kh),
             });
             this.box.add_child(bin);
             return {bin, label, key: k, text: null, tone: null, opacity: -1};
         });
-        this._size = null;
         this._statusText = null;
     }
 
@@ -74,8 +74,7 @@ export class KeyLabels {
                 it.tone = tone;
                 // warm white; the key under the finger warms to amber; just pressed: green; shift or caps on: soft green
                 const c = popped ? mix(GREEN, WHITE, 0.4) : latched ? mix(PAPER, GREEN, 0.6) : mix(PAPER, AMBER, 0.55 * (focus / 2));
-                it.label.style = `font-size: ${it.size}px; font-weight: 500; color: rgb(${c[0]}, ${c[1]}, ${c[2]}); ` +
-                    'text-shadow: 0 1px 6px rgba(5, 6, 9, 0.55);';
+                it.label.style = `font-size: ${it.size}px; font-weight: 500; color: rgb(${c[0]}, ${c[1]}, ${c[2]});`;
             }
             // A pressed key's letter swells and settles: the confirmation that this one counted.
             const sc = 1 + 0.45 * k.pop;
@@ -95,7 +94,7 @@ export class KeyLabels {
         if (pk && pk !== this._peekChar) {
             this._peekChar = pk;
             this.peekLabel.text = pk === ' ' ? '_' : pk;
-            const [pw] = this.peekLabel.get_preferred_width(-1);
+            const [, pw] = this.peekLabel.get_preferred_width(-1);      // natural width: the minimum is that of an ellipsis
             this._pw = pw;
         }
         const cnt = Math.min(view.typed, 30);
@@ -112,16 +111,17 @@ export class KeyLabels {
         if (msg !== this._statusText) {
             this._statusText = msg;
             this.status.text = msg;
-            this._size = null;
         }
         const sOp = msg ? Math.round((view.typed === 0 ? 0.65 : 0.5) * p * 255) : 0;
         if (sOp !== this.status.opacity)
             this.status.opacity = sOp;
-        if (this._size !== this.status.text) {
-            this._size = this.status.text;
-            const [w] = this.status.get_preferred_width(-1);
-            // alone in the strip it is centred; beside a full row of dots it sits to their right
-            const x = view.typed === 0 ? this.w / 2 - w / 2 : this.w / 2 + 15.5 * 0.34 * U + 14;
+        // Alone in the strip it is centred; beside a full row of dots it sits to their right, but never past the
+        // edge of a keyboard that placement has shrunk.
+        const place = `${msg}|${view.typed === 0}|${this.w}|${this.top}`;
+        if (place !== this._statusPlace) {
+            this._statusPlace = place;
+            const [, w] = this.status.get_preferred_width(-1);
+            const x = view.typed === 0 ? this.w / 2 - w / 2 : Math.min(this.w / 2 + 15.5 * 0.34 * U + 14, this.w - w - 12);
             this.status.set_position(Math.round(x), Math.round(this.top * 0.5 - 10));
         }
     }

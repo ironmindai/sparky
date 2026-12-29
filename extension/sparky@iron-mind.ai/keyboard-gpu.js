@@ -9,6 +9,10 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
 
+import {keysBox, PANEL, TILE} from './keyboard.js';
+
+const glsl = c => `vec3(${c.map(v => (v / 255).toFixed(4)).join(', ')})`;
+
 export const MAX_KEYS = 64;
 
 const DECL = `
@@ -33,6 +37,12 @@ const FRAGMENT = `
     vec3 white = vec3(1.0, 0.98, 0.94);
     vec3 light = vec3(0.0);
 
+    // The solid board: an opaque panel with a thin edge, then a tile for each key. Light is added on top.
+    vec2 pq = abs(p - G.xy * 0.5) - (G.xy * 0.5 - 0.3 * U);
+    float psd = length(max(pq, 0.0)) + min(max(pq.x, pq.y), 0.0) - 0.3 * U;
+    float board = 1.0 - smoothstep(-1.0, 0.0, psd);
+    vec3 solid = mix(${glsl(PANEL)}, COL, 0.55 * smoothstep(-2.5, -1.5, psd));
+
     for (int i = 0; i < ${MAX_KEYS}; i++) {
         vec4 k = K[i];
         if (k.z <= 0.0) break;
@@ -44,6 +54,8 @@ const FRAGMENT = `
         vec2 q = abs(d0) - (hs - 0.07 * U - r);
         float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;     // 0 on the outline, negative inside
         vec3 base = mix(COL, green, s.z * 0.85);
+        vec3 tile = mix(${glsl(TILE)}, COL, 0.22 * smoothstep(-2.0, -1.0, sd));
+        solid = mix(solid, tile, 1.0 - smoothstep(-0.5, 0.5, sd));
         float focus = smoothstep(0.55, 1.0, s.x);       // only the key under the fingertip, not its neighbours
         float cap = 1.0 - smoothstep(-1.5, 1.5, sd);
         light += vec3(1.0, 0.97, 0.92) * cap * 0.07 * focus * pres + mix(COL, green, 0.6) * cap * (0.07 * s.z + 0.14 * s.w) * pres;
@@ -139,7 +151,10 @@ const FRAGMENT = `
     float a = clamp(max(light.r, max(light.g, light.b)), 0.0, 1.0);
     vec3 lrgb = min(light, vec3(1.0));
     float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
-    cogl_color_out = vec4(lrgb + n * a / 255.0, a);
+    float cover = board * smoothstep(0.0, 0.95, pres);       // fully opaque once it has faded in
+    vec3 rgb = min(solid * cover + lrgb, vec3(1.0));
+    float alpha = max(cover, a);
+    cogl_color_out = vec4(rgb + n * alpha / 255.0, alpha);
 `;
 
 let EffectClass = null;
@@ -171,17 +186,17 @@ export class GpuKeyboard {
     attach(actor) { this._actor = actor; actor.add_effect(this.fx); }
     detach() { this._actor?.remove_effect(this.fx); this._actor = null; }
 
-    // w x h is the size of the widget in pixels: the strip on top, then the keys.
+    // w x h is the size of the widget in pixels; keysBox says where the keys are inside it.
     update(w, h) {
         const v = this.view;
         if (!v.keys.length)
             return;
-        const kh = w / v.aspect, top = h - kh, U = kh * v.keys[0].h;
+        const {x: left, y: top, w: kw, h: kh} = keysBox(w, v.aspect), U = kh * v.keys[0].h;
         if (this._keysFor !== `${w}x${h}x${v.keys.length}`) {       // key boxes only change with the size
             const K = this._K;
             K.fill(0);
             v.keys.forEach((k, i) => {
-                K[i * 4] = k.x * w; K[i * 4 + 1] = top + k.y * kh; K[i * 4 + 2] = k.w * w; K[i * 4 + 3] = k.h * kh;
+                K[i * 4] = left + k.x * kw; K[i * 4 + 1] = top + k.y * kh; K[i * 4 + 2] = k.w * kw; K[i * 4 + 3] = k.h * kh;
             });
             this._keysFor = `${w}x${h}x${v.keys.length}`;
         }
@@ -190,13 +205,13 @@ export class GpuKeyboard {
         const T = this._T;
         T.fill(0);
         v.tips.slice(0, 2).forEach((tip, i) => {
-            T[i * 4] = (tip.sx ?? tip.x) * w; T[i * 4 + 1] = top + (tip.sy ?? tip.y) * kh;
+            T[i * 4] = left + (tip.sx ?? tip.x) * kw; T[i * 4 + 1] = top + (tip.sy ?? tip.y) * kh;
             T[i * 4 + 2] = tip.p; T[i * 4 + 3] = tip.live ? 1 : 0.35;
         });
         const R = this._R;
         for (let i = 0; i < 4; i++) {
             const r = v.ripples[v.ripples.length - 1 - i];
-            R[i * 4] = r ? r.x * w : 0; R[i * 4 + 1] = r ? top + r.y * kh : 0; R[i * 4 + 2] = r ? r.q : -1; R[i * 4 + 3] = 0;
+            R[i * 4] = r ? left + r.x * kw : 0; R[i * 4 + 1] = r ? top + r.y * kh : 0; R[i * 4 + 2] = r ? r.q : -1; R[i * 4 + 3] = 0;
         }
         const L = this._L, HB = this._HB;
         for (let h = 0; h < 2; h++) {
@@ -204,7 +219,7 @@ export class GpuKeyboard {
             if (!hand) { HB[h * 4] = HB[h * 4 + 1] = 1e9; HB[h * 4 + 2] = HB[h * 4 + 3] = -1e9; continue; }
             let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
             for (let i = 0; i < 21; i++) {
-                const x = hand[i * 2] * w, y = top + hand[i * 2 + 1] * kh;
+                const x = left + hand[i * 2] * kw, y = top + hand[i * 2 + 1] * kh;
                 L[(h * 21 + i) * 2] = x; L[(h * 21 + i) * 2 + 1] = y;
                 x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
             }

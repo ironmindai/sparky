@@ -17,6 +17,24 @@ export const BONES = [];
 for (let f = 0; f < 5; f++) for (let j = 0; j < 3; j++) BONES.push([1 + 4 * f + j, 2 + 4 * f + j]);
 BONES.push([0, 1], [0, 5], [5, 9], [9, 13], [13, 17], [0, 17]);
 export const BAND = 0.17;           // height of the readout strip above the keys, as a fraction of the keys' height
+export const PAD = 0.012;           // panel margin round the keys, as a fraction of the widget's width
+export const PANEL = [14, 16, 23];  // the solid board behind the keys
+export const TILE = [30, 33, 44];   // ... and each key on it
+
+// Where the keys sit inside a widget `w` wide, and how tall the widget is (sparky/kbdplace.py computes the same).
+export function keysBox(w, aspect) {
+    const x = PAD * w, kw = w - 2 * x, kh = kw / aspect, y = x + BAND * kh;
+    return {x, y, w: kw, h: kh, height: y + kh + x};
+}
+
+function roundedRect(cr, x, y, w, h, r) {
+    cr.newSubPath();
+    cr.arc(x + w - r, y + r, r, -Math.PI / 2, 0);
+    cr.arc(x + w - r, y + h - r, r, 0, Math.PI / 2);
+    cr.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI);
+    cr.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5);
+    cr.closePath();
+}
 
 const mix = (a, b, f) => a.map((v, i) => v + (b[i] - v) * f);
 const smooth = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
@@ -171,14 +189,39 @@ export class KeyboardView {
         return up ? k.alt : k.label;
     }
 
-    // w x h is the whole widget: the readout strip on top and the keys under it.
+    // The opaque board and the key tiles, under everything that glows.
+    drawBoard(cr, w, box, p) {
+        const c = this.color, U = box.h * this.keys[0].h, a = Math.min(1, p / 0.95);
+        const rgb = (v, alpha) => cr.setSourceRGBA(v[0] / 255, v[1] / 255, v[2] / 255, alpha);
+        cr.setOperator(Cairo.Operator.OVER);
+        roundedRect(cr, 0.75, 0.75, w - 1.5, box.height - 1.5, 0.3 * U);
+        rgb(PANEL, a);
+        cr.fillPreserve();
+        cr.setLineWidth(1.5);
+        rgb(c, 0.55 * a);
+        cr.stroke();
+        for (const k of this.keys) {
+            roundedRect(cr, box.x + k.x * box.w + 0.07 * U, box.y + k.y * box.h + 0.07 * U,
+                k.w * box.w - 0.14 * U, k.h * box.h - 0.14 * U, 0.2 * U);
+            rgb(TILE, a);
+            cr.fillPreserve();
+            cr.setLineWidth(1);
+            rgb(c, 0.22 * a);
+            cr.stroke();
+        }
+    }
+
+    // w is the width of the whole widget; its height is keysBox(w, aspect).height.
     draw(cr, w, h, ds = 1) {
         this.ds = ds;
         const p = this.presence;
         if (p < 0.004 || !this.keys.length) return;
-        const kw = w, kh = w / this.aspect, top = h - kh;       // the keys' box
+        const box = keysBox(w, this.aspect), kw = box.w, kh = box.h, top = box.y;
         const U = kh * this.keys[0].h;                          // one key-height in pixels
         const t = this.t, c = this.color;
+        cr.save();
+        this.drawBoard(cr, w, box, p);
+        cr.translate(box.x, 0);             // from here on x is measured from the left edge of the keys
         cr.setOperator(Cairo.Operator.ADD);
         cr.selectFontFace('Sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.NORMAL);
 
@@ -233,7 +276,7 @@ export class KeyboardView {
             cr.setFontSize(U * (text.length > 2 ? 0.27 : 0.40) * (1 + 0.05 * hot));
             const ext = cr.textExtents(text);
             const lc = mix(mix(c, WHITE, 0.35 + 0.5 * hot), GREEN, g * 0.5);
-            cr.setSourceRGBA(lc[0] / 255, lc[1] / 255, lc[2] / 255, Math.min(1, (0.5 + 0.5 * hot + 0.2 * g) * p));
+            cr.setSourceRGBA(lc[0] / 255, lc[1] / 255, lc[2] / 255, Math.min(1, p));
             cr.moveTo(ox - ext.width / 2 - ext.xBearing, oy - ext.height / 2 - ext.yBearing);
             cr.showText(text);
         }
@@ -289,8 +332,9 @@ export class KeyboardView {
             }
         });
 
-        this.drawReadout(cr, w, top, U, p);
+        this.drawReadout(cr, kw, top, U, p);
         cr.setOperator(Cairo.Operator.OVER);
+        cr.restore();
     }
 
     statusText() {

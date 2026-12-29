@@ -85,7 +85,7 @@ def keyboard(s, f, args):
     if args.close:
         send(s, cmd='keyboard_close')
     else:
-        send(s, cmd='keyboard', peek=args.peek, report=args.report, wait=args.wait)
+        send(s, cmd='keyboard', place=args.place, peek=args.peek, report=args.report, wait=args.wait)
     for line in f:
         e = json.loads(line)
         if e['type'] == 'note' and 'ok' in e and not e.get('replay'):
@@ -222,6 +222,8 @@ def main():
     a.add_argument('--report', action='store_true', help='send a [keyboard report] message when the user finishes')
     a.add_argument('--wait', action='store_true', help='block until the user finishes and print how it ended (for scripts)')
     a.add_argument('--close', action='store_true', help='close the keyboard if it is up')
+    a.add_argument('--place', choices=['auto', 'top', 'bottom', 'left', 'right', 'middle'], default='auto',
+                   help='where on the screen (auto: clear of what is being typed into)')
     sub.add_parser('doctor', help='check that everything Sparky needs is installed and working')
     a = sub.add_parser('face', help='the orb on the desktop: show (small, bottom right), full (whole screen), hide, auto, away (get out of the way)')
     a.add_argument('mode', choices=['show', 'full', 'hide', 'auto', 'away'])

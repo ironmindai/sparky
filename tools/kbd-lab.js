@@ -5,7 +5,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
-import {KeyboardView, BAND} from '../extension/sparky@iron-mind.ai/keyboard.js';
+import {KeyboardView, keysBox} from '../extension/sparky@iron-mind.ai/keyboard.js';
 
 const SIM = ARGV.includes('--sim');
 const view = new KeyboardView();
@@ -19,9 +19,9 @@ Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.ST
 const area = new Gtk.DrawingArea({hexpand: true, vexpand: true});
 let box = null;                      // where the keys are inside the window
 area.set_draw_func((a, cr, w, h) => {
-    const kh = Math.min(h / (1 + BAND), w / view.aspect), kw = kh * view.aspect;
-    const ww = kw, hh = kh * (1 + BAND);
-    box = {x: (w - ww) / 2, y: (h - hh) / 2 + hh - kh, w: kw, h: kh};
+    const ww = Math.min(w, h * 100 / keysBox(100, view.aspect).height);
+    const g = keysBox(ww, view.aspect), hh = g.height;
+    box = {x: (w - ww) / 2 + g.x, y: (h - hh) / 2 + g.y, w: g.w, h: g.h};
     cr.translate((w - ww) / 2, (h - hh) / 2);
     view.draw(cr, ww, hh, 1);
 });

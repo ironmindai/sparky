@@ -5,7 +5,7 @@
 import Cairo from 'cairo';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {KeyboardView, BAND} from '../extension/sparky@iron-mind.ai/keyboard.js';
+import {KeyboardView, keysBox} from '../extension/sparky@iron-mind.ai/keyboard.js';
 
 const [path, out = '.'] = ARGV;
 const W = 1500, DS = 1;
@@ -14,7 +14,7 @@ const [, bytes] = Gio.File.new_for_path(path).load_contents(null);
 const lines = new TextDecoder().decode(bytes).split('\n').filter(Boolean).map(l => JSON.parse(l));
 let H = 0;
 for (const m of lines) {
-    if (m.type === 'layout') { view.setLayout(m); view.presence = 1; H = Math.round(W / m.aspect * (1 + BAND)); }
+    if (m.type === 'layout') { view.setLayout(m); view.presence = 1; H = Math.round(keysBox(W, m.aspect).height); }
     else if (m.type === 'frame') { view.setFrame(m); view.update(1 / 30); }
     else if (m.snap) {
         const surf = new Cairo.ImageSurface(Cairo.Format.ARGB32, W * DS, H * DS);
