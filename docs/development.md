@@ -8,6 +8,7 @@
 | `desk/`, `bin/desk`, `extension/desk@iron-mind.ai/`, `skill/desk/` | The desktop-control toolkit |
 | `extension/sparky@iron-mind.ai/` | The shell extension: `extension.js`, `face.js` (Cairo orb), `face-gpu.js` (shader orb) |
 | `sparky/kbd.py`, `kbdlayout.py`, `desk/inject.py`, `extension/…/keyboard.js` | The virtual keyboard (see [architecture](architecture.md#the-virtual-keyboard)); runs in `.venv-kbd` |
+| `sparky/mail.py` | Requests by email and `sparky mail` (see [architecture](architecture.md#requests-by-email)) |
 | `bin/sparky` | The command-line client (system Python, no dependencies) |
 | `tools/` | `face-lab.js` (orb test window), `face-bench*.js` (frame cost), `render-images.js` (README images), `gen-config-docs.py`, `make-sounds.py` |
 | `tests/` | Unit tests that need no audio hardware or desktop |

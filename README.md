@@ -103,6 +103,7 @@ sparky face show | full | hide | auto | away    # the orb
 sparky radio [play rock | next | stop | close]  # the on-screen radio
 sparky history list --date yesterday            # past conversations
 sparky job list | show 3 | cancel 3             # background jobs (also: start, answer)
+sparky mail list | read 12 | status             # its own mailbox, if set up (see Email)
 sparky train sparky stop                        # guided voice training
 sparky doctor
 ```
@@ -129,6 +130,19 @@ too. It comes with internet stations from Sweden and SomaFM; set your own with `
 from a terminal: `sparky radio play rock`, `next`, `prev`, `stop`, `volume up`, `place top-right`, `close`.
 It uses the same hand tracker as the virtual keyboard (`.venv-kbd`), and hands the camera over while the
 keyboard is up. The camera is on only while the set is visible, and its pictures are never stored.
+
+## Email
+
+Optional: give the assistant its own mailbox and it takes requests by email, answering in the same thread.
+Put `SPARKY_MAIL_ADDRESS`, `SPARKY_MAIL_HOST` (and optionally `SPARKY_MAIL_NAME`) in
+`~/.config/sparky/mail.env` and the password in `~/.config/sparky/mail.password` (`chmod 600`), then run
+`sparky mail activate user@example.com` with the address your requests will come from. The inbox is checked
+every 5 seconds.
+
+Only your own mail, sent while logged in to the same mail server, is treated as a request; this currently needs
+a [Mailcow](https://mailcow.email) server that hosts both mailboxes. Anything else is only read when you ask
+(`sparky mail list | search | read`), as untrusted data. Details in
+[docs/architecture.md](docs/architecture.md#requests-by-email).
 
 ## Quiet
 
@@ -176,6 +190,7 @@ after you have stopped talking. They are told to ask before anything destructive
   instruction, not a guarantee.
 - **Anyone who can speak to the microphone can instruct it.** The trained wake word is tuned to your voice, but
   it is not a security feature.
+- With [email](#email) set up, whoever can send from your mail account can instruct it, from anywhere.
 - Audio is processed locally. Only the *text of requests addressed to Sparky* (and whatever it reads or does to
   answer them) goes to Anthropic through Claude Code. While idle, room speech is not transcribed unless it
   sounds like the wake word, and is never stored.

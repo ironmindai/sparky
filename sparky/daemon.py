@@ -190,6 +190,9 @@ DEFAULTS = {
 }
 # How long a gap must last before a job report is spoken into it.
 REPORT_SETTLE = 0.6
+# Longer for anything emailed: after an interruption the brain looks idle until the next turn starts, and a
+# request sent into that moment would be answered with someone else's words.
+MAIL_SETTLE = 5.0
 
 # Stop words that are also just things people mutter. They silence Sparky while
 # it is talking, but do not abort a job it is quietly working on.
@@ -331,6 +334,12 @@ class Sparky:
         self.reports = []           # (job id, text) waiting for a gap to be told to the brain
         self.report_watch = None
         self.resetting = False
+        # Requests by email (sparky/mail.py): waiting, the one in hand, jobs they started, replies to hand over.
+        self.mail_queue = []        # {'id', 'thread', 'text'}
+        self.mail_turn = None       # {'id', 'thread', 'detail': []} while the brain is answering one
+        self.mail_jobs = {}         # job id -> thread
+        self.mail_out = []
+        self.mail_writer = None
 
     # -- events out ---------------------------------------------------------
     async def emit(self, event):
@@ -442,7 +451,7 @@ class Sparky:
                 'mic': (getattr(self.ears, 'source', None) or 'default (no echo cancelling)') if self.ears else None,
                 'voice': self.cfg['voice'] if self.voice else None,
                 'talking': bool(self.voice and self.voice.pending),   # true even while it is held back
-                'mined': mined_count(), 'jobs': self.jobs.listing(),
+                'mined': mined_count(), 'jobs': self.jobs.listing(), 'mail': True,
                 'face': self.cfg['face'], 'face_idle': self.cfg['face_idle_seconds'],
                 'face_renderer': self.cfg['face_renderer'], 'face_color': self.cfg['face_color'],
                 'trained': sorted(f[:-4].replace('_', ' ') for f in os.listdir(WAKE_MODELS) if f.endswith('.npz'))
@@ -848,6 +857,9 @@ class Sparky:
 
     # -- actions ------------------------------------------------------------
     async def ask(self, text, heard=None):
+        # Said or typed here: whatever comes back now is not to be emailed.
+        self.mail_abort('A request at the computer cut in while I was working on this, so I have no finished answer '
+                        'to send. Reply if you want me to carry on with it.')
         self._new_turn()
         await self.emit({'type': 'heard', 'text': heard or text})
         await self._send(text)
@@ -866,6 +878,7 @@ class Sparky:
         await self.set_state()
 
     async def stop(self, dormant=True):
+        self.mail_abort('This was stopped at the computer before I finished.')
         self.working_sound(False)
         self.halting = self.brain.busy     # cleared when the job reports back
         self.on_hold = False
@@ -1003,6 +1016,10 @@ class Sparky:
         if self.voice and announce:
             self.voice.stop()
         self.resetting = True       # no report may slip into the session on its way out
+        self.mail_abort('A new session was started before I finished this.')
+        for thread in set(self.mail_jobs.values()):
+            self.mail_reply(thread, 'A new session was started, which stopped the background work for this request.')
+        self.mail_jobs = {}
         try:
             await self.jobs.clear()
             await self.brain.reset()
@@ -1034,12 +1051,16 @@ class Sparky:
                 if not task:
                     return False, 'sparky: no task given'
                 job = self.jobs.start(task, msg.get('title'))
+                if self.mail_turn:
+                    self.mail_jobs[job.id] = self.mail_turn['thread']
                 return True, f'job {job.id} started: {job.title}'
             if action == 'list':
                 now = time.time()
                 return True, '\n'.join(listing_line(j, now) for j in self.jobs.listing()) or 'no jobs'
             if action == 'cancel' and msg.get('id') == 'all':
                 count = await self.jobs.cancel_all()
+                for job_id in list(self.mail_jobs):
+                    self.mail_job_cancelled(job_id)
                 self.reports = [r for r in self.reports    # a cancelled job reports nothing
                                 if not (j := self.jobs.get(r[0])) or j.state != 'cancelled']
                 return True, f'cancelled {count} jobs'
@@ -1052,6 +1073,7 @@ class Sparky:
                 return (True, show_text(job)) if job else (False, 'no such job')
             if action == 'cancel':
                 await self.jobs.cancel(job_id)
+                self.mail_job_cancelled(job_id)
                 self.reports = [r for r in self.reports if r[0] != job_id]
                 return True, f'job {job_id} cancelled'
             if action == 'answer':
@@ -1059,46 +1081,110 @@ class Sparky:
                 if not text:
                     return False, 'sparky: no answer given'
                 self.jobs.answer(job_id, text)
+                if self.mail_turn:          # answered by email: the outcome goes to that thread
+                    self.mail_jobs[job_id] = self.mail_turn['thread']
                 self.reports = [r for r in self.reports if r[0] != job_id]     # the question is settled
                 return True, f'job {job_id} resumed'
             return False, f'sparky: unknown job command {action!r}'
         except JobError as e:
             return False, str(e)
 
-    async def on_job_report(self, job):
-        self.reports.append((job.id, report_text(job)))
+    # -- requests by email ---------------------------------------------------------
+    def mail_reply(self, thread, text, request_id=None):
+        self.mail_out.append({'type': 'mail_reply', 'thread': thread, 'text': text, 'id': request_id})
+        self.mail_flush()
+
+    def mail_flush(self):
+        w = self.mail_writer
+        while self.mail_out and w and not w.is_closing():
+            w.write((json.dumps(self.mail_out.pop(0)) + '\n').encode())
+
+    def mail_abort(self, why):
+        turn, self.mail_turn = self.mail_turn, None
+        if turn:
+            self.mail_reply(turn['thread'], why, turn['id'])
+
+    def mail_done(self, text):
+        turn, self.mail_turn = self.mail_turn, None
+        self.mail_reply(turn['thread'], '\n\n'.join([text.strip(), *turn['detail']]).strip(), turn['id'])
+
+    def mail_job_cancelled(self, job_id):
+        thread = self.mail_jobs.pop(job_id, None)
+        if thread and not (self.mail_turn and self.mail_turn['thread'] == thread):
+            self.mail_reply(thread, 'The background work for this request was cancelled.')
+
+    def on_mail(self, msg):
+        self.mail_queue.append({'id': str(msg.get('id')), 'thread': str(msg.get('thread')), 'text': str(msg['text'])})
+        self.watch()
+
+    def watch(self):
         if self.report_watch is None or self.report_watch.done():
             self.report_watch = asyncio.create_task(self.watch_reports())
 
-    def at_gap(self):
-        """May Sparky speak up unasked: nobody is talking or expected to, and it has nothing else in hand."""
-        return not (self.quiet or self.deaf or self.resetting or self.brain.busy or self.hearing
+    async def deliver_mail(self):
+        """Give the brain the oldest emailed request, on its own, so the reply is that request's alone."""
+        if not self.mail_queue or not self.at_gap(even_quiet=True):
+            return False
+        request = self.mail_queue.pop(0)
+        self._new_turn()
+        self.t_heard = None
+        self.mail_turn = {'id': request['id'], 'thread': request['thread'], 'detail': []}
+        said = request['text'].split('Their message:\n', 1)[-1]
+        await self.emit({'type': 'heard', 'text': 'Email: ' + said[:300]})
+        try:
+            await self._send(request['text'])
+        except Exception:
+            self.brain.busy = False
+            self.mail_turn = None
+            self.mail_queue.insert(0, request)
+            raise
+        return True
+
+    async def on_job_report(self, job):
+        self.reports.append((job.id, report_text(job)))
+        self.watch()
+
+    def at_gap(self, even_quiet=False):
+        """May Sparky speak up unasked: nobody is talking or expected to, and it has nothing else in hand.
+        `even_quiet`: emailed work goes on during quiet hours (silently)."""
+        return not (self.quiet and not even_quiet or self.deaf or self.resetting or self.brain.busy or self.hearing
                     or (self.voice and self.voice.pending) or time.monotonic() < self.attentive_until)
 
     async def watch_reports(self):
-        """Runs while reports are queued. The gap has to last: "stopped hearing" comes just before the
-        words themselves, and the end of speech just before the follow-up window opens."""
+        """Runs while reports or emailed requests are queued. The gap has to last: "stopped hearing" comes just
+        before the words themselves, and the end of speech just before the follow-up window opens."""
         since = None
-        while self.reports:
-            if not self.at_gap():
+        while self.reports or self.mail_queue:
+            emailed = bool(self.mail_queue) or any(r[0] in self.mail_jobs for r in self.reports)
+            if not self.at_gap(even_quiet=emailed):
                 since = None
             elif since is None:
                 since = time.monotonic()
-            elif time.monotonic() - since >= REPORT_SETTLE:
+            elif time.monotonic() - since >= (MAIL_SETTLE if emailed else REPORT_SETTLE):
                 since = None
                 try:
-                    await self.deliver_reports()
-                except Exception as e:  # noqa: BLE001 - the reports are still queued; try again shortly
-                    print('could not deliver a job report:', e, flush=True)
+                    if not await self.deliver_mail():
+                        await self.deliver_reports()
+                except Exception as e:  # noqa: BLE001 - still queued; try again shortly
+                    print('could not deliver a job report or email:', e, flush=True)
                     await asyncio.sleep(5)
             await asyncio.sleep(0.2)
 
     async def deliver_reports(self):
-        """Tell the brain everything that is queued, in one message, if this is a gap."""
-        if not self.reports or not self.at_gap():
+        """Tell the brain what is queued, in one message, if this is a gap. Reports belonging to an email
+        thread go on their own, one thread at a time, so that only they are emailed."""
+        if not self.reports:
             return False
-        queued, self.reports = self.reports, []
+        tags = [self.mail_jobs.get(r[0]) for r in self.reports]
+        thread = next((t for t in tags if t), None)     # emailed ones first: they may go during quiet hours
+        if not self.at_gap(even_quiet=thread is not None):
+            return False
+        queued = [r for r, t in zip(self.reports, tags) if t == thread]
+        self.reports = [r for r, t in zip(self.reports, tags) if t != thread]
         text = '\n\n'.join(t for _, t in queued)
+        if thread:
+            text += '\n\n(This work was requested by email: your reply is also emailed to the user.)'
+            self.mail_turn = {'id': None, 'thread': thread, 'detail': []}
         self._new_turn()
         self.t_heard = None         # nobody spoke: nothing to time the reply against
         await self.emit({'type': 'job_report', 'text': text})     # not 'heard', and no chime
@@ -1106,9 +1192,13 @@ class Sparky:
             await self._send(text)
         except Exception:
             self.brain.busy = False
+            self.mail_turn = None
             self.reports = queued + self.reports
             raise
         for job_id, _ in queued:
+            job = self.jobs.get(job_id) if thread else None
+            if job and job.state not in ('waiting', 'running'):
+                self.mail_jobs.pop(job_id, None)
             print(f'job {job_id} report delivered', flush=True)
         return True
 
@@ -1288,6 +1378,9 @@ class Sparky:
                 print(f'context: {self.brain.context // 1000}k tokens', flush=True)
             halted, self.halting = self.halting, False
             self.working_sound(False)
+            emailed = bool(self.mail_turn) and not halted
+            if emailed:
+                self.mail_done(f"Something went wrong: {e['text']}" if e.get('error') else e['text'])
             if halted:
                 # The job he stopped has wound down: say nothing more about it
                 # and stay dormant rather than opening the floor.
@@ -1299,6 +1392,8 @@ class Sparky:
             # Only a question earns an answer without the wake word; otherwise
             # a radio or a film in the room would be taken for a command.
             mode = self.cfg['followup']
+            if emailed and mode == 'always':
+                mode = 'question'       # nobody may be in the room: do not open the floor to chatter
             self.expects_answer = mode == 'always' or \
                 (mode == 'question' and e['text'].rstrip().endswith('?'))
             if not (self.voice and self.voice.pending):
@@ -1464,6 +1559,17 @@ class Sparky:
                 elif cmd == 'job':
                     ok, text = await self.job_command(msg)
                     writer.write((json.dumps({'type': 'note', 'ok': ok, 'text': text}) + '\n').encode())
+                elif cmd == 'mail_listen':
+                    self.mail_writer = writer
+                    self.mail_flush()
+                elif cmd == 'mail' and msg.get('text'):
+                    self.on_mail(msg)
+                elif cmd == 'mail_detail':
+                    ok = bool(self.mail_turn and msg.get('text'))
+                    if ok:
+                        self.mail_turn['detail'].append(str(msg['text']).strip()[:50000])
+                    note = 'added to the email reply' if ok else 'there is no emailed request in hand'
+                    writer.write((json.dumps({'type': 'note', 'ok': ok, 'text': note}) + '\n').encode())
                 elif cmd == 'keyboard':
                     place = msg.get('place') or 'auto'
                     if msg.get('wait'):

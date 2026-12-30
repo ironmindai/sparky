@@ -181,6 +181,13 @@ def doctor():
     return 1 if bad else 0
 
 
+def mail(argv):
+    """The assistant's own mailbox (sparky/mail.py)."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    from sparky import mail as m
+    return m.cli(argv)
+
+
 def history(args):
     """Works without the daemon: reads the archive directly."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -259,6 +266,8 @@ def main():
     b = hs.add_parser('show', help='print a whole session')
     b.add_argument('id', help='session id, or its first characters')
     b.add_argument('--no-actions', action='store_true', help='leave out what was run')
+    sub.add_parser('mail', help="the assistant's own mailbox: list, search, read, manage (sparky mail --help)",
+                   add_help=False)
     a = sub.add_parser('job', help='long tasks run in the background by separate workers')
     js = a.add_subparsers(dest='what', required=True)
     b = js.add_parser('start', help='hand a task to a new worker')
@@ -276,6 +285,12 @@ def main():
     if 'SPARKY_JOB' in os.environ and for_the_user_only(args):
         print('sparky: not available to a background worker', file=sys.stderr)
         return 2
+    if args.cmd == 'mail':
+        rest = sys.argv[sys.argv.index('mail') + 1:]
+        if 'SPARKY_JOB' in os.environ and rest[:1] and rest[0] in ('activate', 'detail'):
+            print('sparky: not available to a background worker', file=sys.stderr)
+            return 2
+        return mail(rest)
     if args.cmd == 'doctor':
         return doctor()
     if extra and args.cmd != "train":

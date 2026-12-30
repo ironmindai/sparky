@@ -28,6 +28,7 @@ reads from it or sends it commands over a Unix socket.
 | Face | `extension/sparky@iron-mind.ai/` | Shell extension: top-bar state and menu, the orb (`face.js` drawing, `face-gpu.js` shader), the training panel. |
 | Virtual keyboard | `sparky/kbd.py`, `kbdlayout.py`, `desk/inject.py`, `extension/…/keyboard.js` | See [The virtual keyboard](#the-virtual-keyboard). |
 | Radio | `sparky/radio.py`, `radioapp.py`, `radioview.py`, `radiotrack.py` | See [The radio](#the-radio). |
+| Mail | `sparky/mail.py`, `sparky-mail.service` | See [Requests by email](#requests-by-email). |
 | Desktop control | `desk/`, `extension/desk@iron-mind.ai/`, `skill/desk/` | See [desk.md](desk.md). |
 
 ## The socket protocol
@@ -36,9 +37,10 @@ One JSON object per line, both ways, at `$XDG_RUNTIME_DIR/sparky.sock`. A client
 event and a replay of recent events. `sparky/daemon.py` (`Sparky.client`) is the reference.
 
 Commands: `ask`, `say`, `stop`, `reset`, `set`, `hear` (test: act as if this was said), `face`,
-`train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), the job commands behind `sparky job`, `keyboard` (the virtual keyboard: answers with a `note` when it ends), `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
+`train` / `train_cancel`, `deaf` (used by the training session), `quiet` (`{"on": true, "for": "2h"}`), the job commands behind `sparky job`, `keyboard` (the virtual keyboard: answers with a `note` when it ends), `mail_listen`, `mail` and `mail_detail` (see
+[Requests by email](#requests-by-email)), `subscribe` (`{"levels": true}` for the loudness stream), `status`, `fire` (test).
 Events: `status`, `state` (idle, hearing, processing, attentive, thinking, speaking, quiet), `heard`, `delta`, `tool`,
-`reply`, `reset`, `quiet` (`on`, `until`, `reason`), `jobs` (the job list, on every change), `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
+`reply`, `mail_reply` (only to the mail service), `reset`, `quiet` (`on`, `until`, `reason`), `jobs` (the job list, on every change), `note`, `error`, `wake`, `face`, `train`, and `level` (voice and microphone loudness, about 30 a
 second, only to clients that subscribed).
 
 `sparky hear "text"` injects an utterance as if spoken, which is how the decision rules are tested without a
@@ -83,6 +85,26 @@ the line, about ten seconds).
 - **What halts them.** "Stop" silences Sparky and ends the current turn; jobs carry on. Quiet leaves them
   running and holds their reports until it ends. A new session (or stopping the daemon) kills every job and
   drops the queued reports: reset means everything stops.
+
+## Requests by email
+
+`sparky/mail.py` runs as its own user service, `sparky-mail` (installed by `sparky mail activate`, not by
+`install.sh`; standard library only). It looks at the inbox over IMAP every 5 seconds and connects to the daemon
+like any other client.
+
+- **Who is believed.** A message is a request only if the two topmost `Received` lines, written by the server,
+  show a password login, and the envelope sender and `From` are both the owner. This relies on a Mailcow server
+  that hosts both mailboxes. Automatic mail, bounces and lists are never run. Everything else in the inbox is
+  data, and is never passed to the assistant by the service.
+- **What is passed on.** Only the newly typed text: quoted and forwarded text is left out and attachments are
+  not opened.
+- **One at a time.** The daemon gives the brain a request on its own at a gap (also during quiet hours, silently),
+  and its reply goes back to that thread only, to the owner only. Jobs started for a request report to the same
+  thread. Cutting in at the computer, "stop" or a new session ends it, and the reply says so.
+- **At most once.** A message is marked handled before it is run. One that waited more than an hour is not run,
+  and there is a limit of 30 requests an hour against mail loops. State is in `~/.local/share/sparky/mail/`.
+- **`sparky mail`** lists, searches, reads, marks and moves messages. It cannot send to other people or delete
+  for good. `sparky mail status` says what happened to recent mail.
 
 ## The orb
 

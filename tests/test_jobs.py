@@ -247,6 +247,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         s.quiet = s.deaf = s.resetting = s.hearing = False
         s.attentive_until = 0.0
         s.reports = [(1, 'first'), (2, 'second')]
+        s.mail_queue, s.mail_turn, s.mail_jobs, s.mail_out, s.mail_writer = [], None, {}, [], None
         s.emit = emit
         s.working_sound = lambda *a, **k: None
         return s

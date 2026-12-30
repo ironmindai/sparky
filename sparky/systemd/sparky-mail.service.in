@@ -1,0 +1,13 @@
+[Unit]
+Description=Sparky's mailbox: email requests from the user
+After=graphical-session.target sparky.service
+PartOf=graphical-session.target
+
+[Service]
+WorkingDirectory=@INSTALL_DIR@
+ExecStart=/usr/bin/python3 -u -m sparky.mail
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
