@@ -19,5 +19,7 @@ jobs:
       - name: Extension JavaScript parses
         run: |
           for f in extension/*/*.js tools/*.js; do node --check "$f"; done
+      - name: Test dependencies
+        run: pip install numpy
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v

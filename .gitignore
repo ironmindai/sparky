@@ -19,3 +19,6 @@ wake-models/
 *.swp
 .DS_Store
 .venv-kbd/
+
+# Scratch scripts and their output
+playground/
