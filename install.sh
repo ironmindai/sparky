@@ -123,6 +123,9 @@ need_cmd pipewire pipewire
 need_py "import gi" python3-gi
 need_py "import gi; gi.require_version('Atspi', '2.0')" gir1.2-atspi-2.0
 need_py "import PIL" python3-pil
+# the radio, the sessions viewer and the hand mouse draw their own windows
+need_py "import gi; gi.require_version('Gtk', '3.0')" gir1.2-gtk-3.0
+need_py "import cairo, gi; gi.require_foreign('cairo')" python3-gi-cairo
 if [ "$DESK" = 1 ]; then
     need_py "import gi; gi.require_version('Gst', '1.0')" gir1.2-gstreamer-1.0
     gst-inspect-1.0 pipewiresrc >/dev/null 2>&1 || missing_apt+=(gstreamer1.0-pipewire)

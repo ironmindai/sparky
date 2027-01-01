@@ -1,10 +1,12 @@
 import os
 import re
+import tempfile
 import unittest
 
 from sparky import kbdplace
-from sparky.kbd import Keyboard
-from sparky.kbdlayout import Action, Engine, OneEuro, build_layout, index_extended, to_keyboard
+from sparky.kbd import Keyboard, hand_min_size, pointing_tips
+from sparky.kbdlayout import (HAND_MIN_SIZE, Action, Engine, HandGate, OneEuro, build_layout, hand_size, index_extended,
+                              to_keyboard)
 
 
 def centre(e, kid):
@@ -249,6 +251,61 @@ class Pointing(unittest.TestCase):
     def test_a_pointing_finger_counts_and_a_fist_does_not(self):
         self.assertTrue(index_extended(hand(tip_y=0.25)))
         self.assertFalse(index_extended(hand(tip_y=0.62, pip_y=0.60, mcp_y=0.68)))
+
+
+def palm(size, x=0.5, y=0.5):
+    """A pointing hand whose palm is `size` of the picture's height, the wrist at (x, y)."""
+    lm = [(x, y)] * 21
+    lm[5] = lm[9] = lm[17] = (x, y - size)
+    lm[6], lm[8] = (x, y - size * 1.4), (x, y - size * 2)
+    return lm
+
+
+class Distance(unittest.TestCase):
+    def test_the_size_is_the_palm_in_picture_heights(self):
+        self.assertAlmostEqual(hand_size(palm(0.2)), 0.2)
+        sideways = [(0.5, 0.5)] * 21
+        sideways[9] = (0.65, 0.5)                                   # across the picture counts in heights too
+        self.assertAlmostEqual(hand_size(sideways), 0.2)
+
+    def test_a_small_far_hand_does_not_press(self):
+        gate = HandGate(0.07)
+        self.assertEqual(gate.update([palm(0.035)], 0.0), [False])
+        self.assertEqual(gate.update([palm(0.16)], 0.1), [True])
+
+    def test_hysteresis_keeps_a_hand_at_the_limit_steady(self):
+        gate = HandGate(0.07)
+        sizes = (0.060, 0.071, 0.060, 0.069, 0.058, 0.050, 0.060)
+        got = [gate.update([palm(s)], i / 10)[0] for i, s in enumerate(sizes)]
+        self.assertEqual(got, [False, True, True, True, True, False, False])
+
+    def test_an_accepted_hand_does_not_vouch_for_another_or_for_later(self):
+        gate = HandGate(0.07)
+        self.assertEqual(gate.update([palm(0.15, 0.2), palm(0.06, 0.8)], 0.0), [True, False])
+        self.assertEqual(gate.update([palm(0.06, 0.8)], 0.1), [False])
+        self.assertEqual(gate.update([palm(0.06, 0.2)], 0.2), [True])         # missed for a picture or two
+        self.assertEqual(gate.update([palm(0.06, 0.2)], 2.0), [False])
+
+    def test_zero_turns_it_off(self):
+        self.assertEqual(HandGate(0).update([palm(0.01)], 0.0), [True])
+
+    def test_only_a_near_hand_becomes_a_pointer(self):
+        class Mark:
+            def __init__(self, xy):
+                self.x, self.y = xy
+        near, far = [[Mark(q) for q in palm(s, y=0.6)] for s in (0.15, 0.03)]
+        self.assertEqual(len(pointing_tips([near, far], HandGate(0.07), 0.0)), 1)
+        self.assertEqual(pointing_tips([far], HandGate(0.07), 0.0), [])
+
+    def test_the_setting_comes_from_the_config_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'config.toml')
+            self.assertEqual(hand_min_size(path), HAND_MIN_SIZE)
+            for text, want in (('hand_min_size = 0.1\n', 0.1), ('hand_min_size = "big"\n', HAND_MIN_SIZE),
+                               ('oops [', HAND_MIN_SIZE)):
+                with open(path, 'w') as f:
+                    f.write(text)
+                self.assertEqual(hand_min_size(path), want, text)
 
 
 class Fake:

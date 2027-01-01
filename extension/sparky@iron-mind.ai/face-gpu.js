@@ -31,7 +31,22 @@ const FRAGMENT = `
     float rr = dot(c, c);
     light += U0.x * exp(-rr / 0.060) + U0.y * exp(-rr / 0.0085);
     light += U1.y * exp(-pow((sqrt(rr) - U1.x) * 55.0, 2.0));
-    vec3 rgb = COL * light;
+    vec3 tint = COL;
+    float party = U1.z;
+    if (party > 0.001) {
+        float rad = sqrt(rr);
+        float ang = atan(c.y + U2.z, c.x) / 6.2831853;
+        // Coloured light beams turning behind the cloud, brighter on the beat, gone before the edge of the box.
+        float ray = pow(0.5 + 0.5 * cos(6.2831853 * ang * 7.0 + U2.x * 2.0), 6.0)
+            + 0.6 * pow(0.5 + 0.5 * cos(6.2831853 * ang * 5.0 - U2.x * 3.0), 10.0);
+        float reach = smoothstep(0.07, 0.17, rad) * (1.0 - smoothstep(0.26, 0.49, rad));
+        light += party * U0.z * ray * reach * (0.20 + 0.34 * U2.y);
+        // The colour goes round the wheel with the angle and the distance, and turns with the music.
+        float h = ang + rad * 0.9 + U1.w;
+        vec3 wheel = 0.35 + 0.65 * clamp(abs(fract(h + vec3(0.0, 0.6666667, 0.3333333)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+        tint = mix(COL, wheel, party);
+    }
+    vec3 rgb = tint * light;
     rgb = mix(rgb, vec3(1.0), clamp(light - 1.0, 0.0, 1.0) * 0.55);     // the hottest spots go white
     float a = clamp(max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
     rgb = min(rgb, vec3(1.0));
@@ -46,7 +61,7 @@ function effectClass() {
     EffectClass ??= GObject.registerClass({GTypeName: `SparkyOrbEffect${GLib.get_monotonic_time()}`},
         class SparkyOrbEffect extends Shell.GLSLEffect {
             vfunc_build_pipeline() {
-                const decl = `uniform vec3 COL; uniform vec4 U0; uniform vec4 U1; uniform vec4 P[${MAX_POINTS}];`;
+                const decl = `uniform vec3 COL; uniform vec4 U0; uniform vec4 U1; uniform vec4 U2; uniform vec4 P[${MAX_POINTS}];`;
                 this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, decl, FRAGMENT, false);
             }
         });
@@ -75,15 +90,16 @@ export class GpuOrb {
     // Work out this frame and hand it to the shader. The actor is a square of any size.
     update() {
         const orb = this.orb, buf = this._buf;
-        const {bloom, core, dim, ringR, ringA} = orb.sparks(buf, this.maxPoints);
+        const {bloom, core, dim, ringR, ringA, party, hue, beams, kick, hop} = orb.sparks(buf, this.maxPoints);
         if (this._loc === null || this._loc.some(l => l < 0)) {
-            const loc = ['U0', 'U1', 'P', 'COL'].map(n => this.fx.get_uniform_location(n));
+            const loc = ['U0', 'U1', 'P', 'COL', 'U2'].map(n => this.fx.get_uniform_location(n));
             if (loc.some(l => l < 0))
                 return;             // the pipeline is built on the first paint
             this._loc = loc;
         }
         this.fx.set_uniform_float(this._loc[0], 4, [bloom, core, dim, 0]);
-        this.fx.set_uniform_float(this._loc[1], 4, [ringR, ringA, 0, 0]);
+        this.fx.set_uniform_float(this._loc[1], 4, [ringR, ringA, party, hue]);
+        this.fx.set_uniform_float(this._loc[4], 4, [beams, kick, hop, 0]);
         this.fx.set_uniform_float(this._loc[2], 4, buf);
         this.fx.set_uniform_float(this._loc[3], 3, orb.color.map(v => v / 255));
     }

@@ -24,7 +24,7 @@ const LOOK = {
     hearing:   {spin: 0.30, swell: -0.12, glow: 0.15, pull: 0.95, twist: 0.0, dim: 1.00},
     attentive: {spin: 0.20, swell: 0.00, glow: 0.13, pull: 1.03, twist: 0.0, dim: 1.00},
     processing: {spin: 0.30, swell: 0.00, glow: 0.11, pull: 1.00, twist: 0.0, dim: 1.00},
-    thinking:  {spin: 1.35, swell: 0.06, glow: 0.16, pull: 0.92, twist: 1.5, dim: 1.00},
+    thinking:  {spin: 2.70, swell: 0.06, glow: 0.16, pull: 0.92, twist: 1.5, dim: 1.00},
     speaking:  {spin: 0.30, swell: 0.46, glow: 0.12, pull: 1.00, twist: 0.0, dim: 1.00},
     quiet:     {spin: 0.05, swell: 0.00, glow: 0.03, pull: 1.00, twist: 0.0, dim: 0.22},
     offline:   {spin: 0.05, swell: 0.00, glow: 0.03, pull: 1.00, twist: 0.0, dim: 0.22},
@@ -32,6 +32,28 @@ const LOOK = {
 const KEYS = Object.keys(LOOK.idle);
 export const BINS = 6;
 const HALO = [[2.6, 0.085]];      // [radius multiple, opacity] of the soft rings around near points
+
+// -- which look the face has -----------------------------------------------------------------------------
+// The full-screen look is only ever used when asked for. It covers everything, and the radio is worked by hand:
+// with the radio up it is not used even then.
+export function faceMode({pref, state, away, engaged, dancing, radio}) {
+    if (state === 'quiet' || pref === 'hidden')     // dark and still: a screen lighting up is the last thing wanted
+        return 'hidden';
+    if (pref === 'companion')
+        return 'companion';
+    if (pref === 'ambient')
+        return away || radio ? 'companion' : 'ambient';
+    return engaged || dancing ? 'companion' : 'hidden';
+}
+
+// -- the party, while the radio plays --------------------------------------------------------------------
+const PARTY_STATES = new Set(['idle', 'offline']);  // listening, thinking and speaking keep their own looks
+const BEAT = 0.5;                                   // seconds between beats when the music shows none (120 bpm)
+
+// A colour on the party's wheel (0..1 goes once round), as 0..255. Matches wheel() in the shader.
+export function wheel(h) {
+    return [0, 2 / 3, 1 / 3].map(o => 255 * (0.35 + 0.65 * Math.min(1, Math.max(0, Math.abs(((h + o) % 1) * 6 - 3) - 1))));
+}
 
 // -- shapes the sparks can gather into, in a unit box (0..1 across the drawing) --------------------------
 // The ear, a right ear from the side: each stroke is [depth class, radius, cubic Bézier segments].
@@ -124,6 +146,12 @@ export class Orb {
         this.pulseT = 1;                                // wake ripple, 0..1 while running
         this.ear = 0; this.writing = 0;                 // how far the cloud has turned into each shape, 0..1
         this.writeT = 0;                                // since processing began
+        this.partyOn = false;                           // the radio is playing
+        this.party = 0;                                 // how far into the party look, 0..1
+        this.kick = 0; this.hop = 0;                    // the last beat, fading: brightness, and the bounce
+        this.hue = 0; this.beams = 0;                   // turning of the colours and of the light beams
+        this.music = 0; this.musicAvg = 0;              // the radio's loudness (dB above silence) and its running mean
+        this.sinceBeat = 0; this.sinceHeard = BEAT * 4;
         this.detail = 1;                                // 1 = every point, 2 = every second, ...
         this.glows = new Map();         // soft lights cached at the sizes in use: painting them 1:1 is far cheaper than scaling
     }
@@ -181,6 +209,40 @@ export class Orb {
     setLevels(out, inn) { if (out !== null) this.outLevel = out; if (inn !== null) this.inLevel = inn; }
     setPresence(p) { this.presenceTarget = p; }
     pulse() { this.pulseT = 0; }
+    setParty(on) { this.partyOn = !!on; }
+
+    // The radio's loudness, about 20 a second, in dB below full scale. A jump above the recent mean is a beat.
+    setMusic(db) {
+        const v = Math.max(0, db + 50);
+        if (v > this.musicAvg + 1.6 && v > this.music && this.sinceBeat > 0.27) {
+            this.sinceHeard = 0;
+            this._beat(1);
+        }
+        this.music = v;
+        this.musicAvg += (v - this.musicAvg) * 0.08;
+    }
+
+    _beat(strength) {
+        this.kick = strength;
+        this.sinceBeat = 0;
+    }
+
+    _dance(dt) {
+        const on = this.partyOn && PARTY_STATES.has(this.state);
+        this.party += ((on ? 1 : 0) - this.party) * (1 - Math.exp(-dt / (on ? 0.45 : 0.15)));
+        if (!on && this.party < 0.002) {
+            this.party = this.kick = this.hop = 0;
+            return;
+        }
+        this.sinceBeat += dt;
+        this.sinceHeard += dt;
+        if (this.sinceHeard > 1.6 && this.sinceBeat >= BEAT)    // smooth music, or no loudness: keep the time
+            this._beat(0.7);
+        this.kick *= Math.exp(-dt / 0.16);
+        this.hop = Math.sin(Math.min(1, this.sinceBeat / 0.32) * Math.PI) * 0.035 * this.party;
+        this.hue = (this.hue + dt * (0.09 + 0.25 * this.kick)) % 1;
+        this.beams = (this.beams + dt * (0.7 + 2.2 * this.kick)) % (TAU * 8);
+    }
 
     get visible() { return this.presence > 0.004 || this.presenceTarget > 0; }
 
@@ -198,8 +260,10 @@ export class Orb {
         case 'thinking': target = 0.1 + 0.04 * Math.sin(this.t * 2); break;
         default: target = 0.03 + 0.02 * Math.sin(this.t * 0.9);
         }
+        this._dance(dt);
+        target += (0.12 + 0.55 * this.kick - target) * this.party;
         this.level += (target - this.level) * (1 - Math.exp(-dt / (target > this.level ? 0.035 : 0.17)));
-        this.ry += dt * this.cur.spin;
+        this.ry += dt * (this.cur.spin + this.party * (0.55 + 1.6 * this.kick));
         const morph = 1 - Math.exp(-dt / 0.2);
         this.ear += ((this.state === 'hearing' ? 1 : 0) - this.ear) * morph;
         this.writing += ((this.state === 'processing' ? 1 : 0) - this.writing) * morph;
@@ -215,9 +279,9 @@ export class Orb {
         const p = this.presence;
         if (p < 0.004) return;
         const L = this.level, t = this.t, c = this.color, look = this.cur;
-        const cx = w / 2, cy = h / 2, m = Math.min(w, h);
-        const base = m * 0.215 * look.pull * (0.8 + 0.2 * p) * (1 + 0.025 * Math.sin(t * 0.9));
-        const dim = look.dim * p;
+        const m = Math.min(w, h), cx = w / 2, cy = h / 2 - this.hop * m;
+        const base = m * 0.215 * look.pull * (0.8 + 0.2 * p) * (1 + 0.025 * Math.sin(t * 0.9)) * this.swelling;
+        const dim = this.dimmed;
         cr.setOperator(Cairo.Operator.ADD);
 
         // Bloom behind the cloud and a hot core in its middle.
@@ -230,7 +294,9 @@ export class Orb {
         for (let b = 0; b < BINS; b++) {
             if (!this.counts[b]) continue;
             const far = b < 2;
-            cr.setSourceRGBA(c[0] / 255, c[1] / 255, c[2] / 255, (0.14 + 0.62 * (b + 0.5) / BINS) * dim * (far ? 0.7 : 1));
+            // At a party every depth of the cloud has its own colour.
+            const tint = this.party > 0 ? wheel(this.hue + b / BINS).map((v, k) => c[k] + (v - c[k]) * this.party) : c;
+            cr.setSourceRGBA(tint[0] / 255, tint[1] / 255, tint[2] / 255, (0.14 + 0.62 * (b + 0.5) / BINS) * dim * (far ? 0.7 : 1));
             for (let i = 0; i < this.n; i += step) {
                 if (this.bin[i] !== b) continue;
                 cr.newSubPath();
@@ -240,7 +306,7 @@ export class Orb {
             if (b >= 3) {       // a soft halo around the nearer points: two wide, faint rings per point,
                 // drawn as one batch each (painting a glow image per point costs ten times as much)
                 for (const [grow, alpha] of HALO) {
-                    cr.setSourceRGBA(c[0] / 255, c[1] / 255, c[2] / 255, alpha * dim);
+                    cr.setSourceRGBA(tint[0] / 255, tint[1] / 255, tint[2] / 255, alpha * dim);
                     for (let i = 0; i < this.n; i += step) {
                         if (this.bin[i] !== b) continue;
                         cr.newSubPath();
@@ -263,6 +329,10 @@ export class Orb {
         cr.setOperator(Cairo.Operator.OVER);
     }
 
+    // A dark, silent room (no voice service) does not dim the party.
+    get dimmed() { return (this.cur.dim + (1 - this.cur.dim) * this.party) * this.presence; }
+    get swelling() { return 1 + this.party * (0.14 * this.kick - 0.04); }
+
     glowLevels(dim) {
         const L = this.level, form = this.formed;
         return [Math.min(1, (this.cur.glow * 2.0 + 0.45 * L) * dim * (1 - 0.6 * form)),
@@ -273,10 +343,10 @@ export class Orb {
     // box, and returns the glows and the wake ripple. Kept here so it can be rendered and tested without a Shell.
     sparks(buf, maxPoints) {
         const p = this.presence;
-        const base = 0.215 * this.cur.pull * (0.8 + 0.2 * p) * (1 + 0.025 * Math.sin(this.t * 0.9));
-        const dim = this.cur.dim * p;
+        const base = 0.215 * this.cur.pull * (0.8 + 0.2 * p) * (1 + 0.025 * Math.sin(this.t * 0.9)) * this.swelling;
+        const dim = this.dimmed;
         const step = Math.max(this.detail | 0 || 1, Math.ceil(this.n / maxPoints));
-        this.project(0.5, 0.5, base, 1, 0.0016, step);
+        this.project(0.5, 0.5 - this.hop, base, 1, 0.0016, step);
         let o = 0;
         for (let i = 0; i < this.n; i += step) {
             const b = this.bin[i];
@@ -292,8 +362,15 @@ export class Orb {
             ringR = base * (1.05 + 1.7 * (1 - Math.pow(1 - q, 3)));
             ringA = 0.7 * (1 - q) * (1 - q);
         }
+        // Each beat sends a ring out, unless the wake ripple is using it.
+        if (this.party > 0 && this.pulseT >= 1 && this.sinceBeat < 0.45) {
+            const q = this.sinceBeat / 0.45;
+            ringR = 0.2 + 0.24 * q;
+            ringA = 0.45 * (1 - q) * (1 - q) * this.party;
+        }
         const [bloom, core] = this.glowLevels(dim);
-        return {bloom, core, dim, ringR, ringA};
+        return {bloom, core, dim, ringR, ringA, party: this.party, hue: this.hue, beams: this.beams,
+            kick: this.kick, hop: this.hop};
     }
 
     // Where every point is this frame, in the units of the box it is drawn in (`m` is that box's size).
@@ -326,9 +403,23 @@ export class Orb {
             this.bin[i] = bin;
             if (this.ear > 0.001 || this.writing > 0.001)
                 this.morph(i, cx, cy, m, spread);
+            if (this.party > 0.001 && i % 9 < 2)
+                this.confetti(i, cx, cy, m);
             counts[this.bin[i]]++;
         }
         return counts;
+    }
+
+    // At a party some sparks leave the cloud and dance in a ring round it, jumping outward on the beat.
+    confetti(i, cx, cy, m) {
+        const ph = this.phase[i], way = i % 9 ? -1 : 1, t = this.t;
+        const a = ph + way * (this.beams * 0.45 + t * 0.25 * this.grain[i]);
+        const reach = m * (0.27 + 0.07 * (this.scatter[i] - 0.4) + 0.07 * this.kick + 0.015 * Math.sin(t * 5 + ph * 7));
+        const twinkle = 0.5 + 0.5 * Math.sin(t * 7 + ph * 11);
+        this.sx[i] += (cx + Math.cos(a) * reach - this.sx[i]) * this.party;
+        this.sy[i] += (cy + Math.sin(a) * reach - this.sy[i]) * this.party;
+        this.sr[i] += (m * 0.0052 * (0.5 + 0.9 * twinkle) - this.sr[i]) * this.party;
+        this.bin[i] = BINS - 1 - (twinkle < 0.5 ? 1 : 0);
     }
 
     // Move spark `i` from its place in the cloud toward its place in a shape. Each sets off at its own moment,

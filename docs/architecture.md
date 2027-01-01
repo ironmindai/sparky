@@ -114,6 +114,23 @@ about 240 sparks are and uploads them as a uniform array, the GPU paints every p
 cannot be built it falls back to Cairo. Measured on the author's laptop: shell CPU 15% with the orb hidden,
 27% companion and 22% full-screen with the shader, 36 to 47% with the Cairo version.
 
+Layering: the small orb is centred on the primary monitor and lives in the shell's background group, the bottom of
+the window stack, so it shows on a clear desktop (through the desktop-icons window) and any window covers it. It is
+not drawn in the overview. It is moved up to the top chrome while full screen, or while `face_on_top` is set
+(`sparky face top` / `under`).
+
+The radio comes first: while its process runs (`RadioWatch` is connected) there is no full-screen look, not even
+for `sparky face full`, and the small orb stays under the windows even with `face_on_top`. Both
+settings are kept and apply again when the radio closes. The rule is `faceMode` in `face.js`, tested in
+`tests/test_face.py`.
+
+The full-screen look is only used when asked for (`sparky face full`); time away from the machine changes nothing.
+
+Stepping aside: `sparky face away`, or a window opening while full screen, keeps the orb small (and an on-top one
+under the windows). It comes back once the exchange is over and none of the windows opened since is still on screen
+(closed or minimised). Keyboard or mouse input also ends the full-screen hold. Only new windows are noticed, not a
+new tab in a window that was already open.
+
 Things learned while making it fast, which apply to any shell extension that animates:
 
 - A running `Clutter.Timeline` keeps the whole shell redrawing even with nothing to paint (90% CPU); drive the
@@ -167,23 +184,68 @@ for 0.7 seconds (`keyboard_dwell`) and the ring of sparks around it fills up; at
 - **Staying on a key types it again** after another dwell (hold on `r` for `rrr`); backspace and the arrows repeat
   faster. Shift, Caps, Enter, Done and Cancel do not repeat, so they need the finger to leave first.
 - **Hands.** Every detected hand is drawn as a skeleton, pointing or not, so you can see what the tracker sees; only a hand
-  with its index finger out becomes a pointer.
+  with its index finger out becomes a pointer, and only when it is near the camera: the palm must be at least
+  `hand_min_size` of the picture's height (with hysteresis, `kbdlayout.HandGate`), so that someone far back in the room
+  presses nothing. The radio's tracker is the same code, so both have the gate.
 
 ## The radio
 
-`sparky radio` is independent of the voice service. `sparky/radio.py` holds the stations, the controls (pressed
+`sparky radio` is independent of the voice service. `sparky/radio.py` holds the stations (three banks
+of presets: Sweden, UK and Israel, each picked with its own flag button), the controls (pressed
 like keys of the virtual keyboard, through `kbdlayout.Engine`) and the command line, which talks JSON lines to
 `$XDG_RUNTIME_DIR/sparky-radio.sock`.
 
 - **A process of its own** (`sparky/radioapp.py`, system Python, the transient user unit `sparky-radio`): a GTK 3
   window through XWayland (so it can be put in a corner), a GStreamer player that reconnects a dropped stream, and
   the socket. `radioview.py` draws the set with Cairo; `tools/radio-render.py` renders it to PNG files.
+- **Song titles** come from the stream's own metadata. For shoutcast (ICY) streams the player reads them with a pad
+  probe on GStreamer's `icydemux`: the tag messages on the bus are merged and go on repeating the first title.
+  Other streams (HLS) use the bus. `radio.clean_title` drops titles that say nothing (empty, "-", a bare number,
+  the station's own name) and re-reads Hebrew sent as windows-1255. A title too wide for its window scrolls, and
+  only that strip is repainted for it. Kan's HLS streams carry no titles; Galgalatz and Galei Tzahal send empty
+  ones.
 - **Camera.** `sparky/radiotrack.py` runs in `.venv-kbd` only while the set is visible: not while the screen is
   locked, and not while the virtual keyboard is up (the music plays on).
 - **Voice.** A station change is announced through the daemon's `say`, with the music turned down meanwhile.
   Background workers may only `list` and `status`.
-- Station, volume and place are remembered in `~/.local/state/sparky/radio.json`. Tested without window, camera
+- **The party.** While music is on air the orb dances: turning colours and light beams in the shader, confetti
+  sparks, and a hop and ring on each beat. The shell extension (`RadioWatch`) sends `{"cmd": "subscribe"}` to the
+  radio's socket and gets `playing` (`on`) and `level` (`db`, from a GStreamer `level` element ahead of the volume)
+  lines; `face.js` finds the beats. Listening, thinking and speaking keep their own looks; `hidden`, `away`, quiet
+  and on top / under apply as usual.
+- Country, station (also the one each bank was left on), volume and place are remembered in `~/.local/state/sparky/radio.json`. Tested without window, camera
   or sound in `tests/test_radio.py`.
+
+## The sessions viewer
+
+`sparky sessions` is a small process of its own (`sparky/sessionsapp.py`, the transient user unit `sparky-sessions`,
+socket `$XDG_RUNTIME_DIR/sparky-sessions.sock`). `sparky/sessions.py` holds the list, filters and commands and is
+tested in `tests/test_sessions.py`; `sessionsview.py` draws it. It only reads the archive, and follows a hand with
+the radio's tracker.
+
+## The hand mouse
+
+`sparky mouse` is independent of the voice service too.
+
+```
+ camera ─► MediaPipe hands ─► pose and gesture engine ─► actions ─► profile of the window ─► Mutter RemoteDesktop
+           (mousetrack.py)     (mouse.py, no hardware)              (mouseprofiles.py)       and the Desk Bridge
+```
+
+- **Three parts.** `mouse.py` turns landmarks and time into a picture for the overlay and a list of actions, with no
+  camera or desktop in it (`tests/test_mouse.py`). `mouseapp.py` (system Python, the user unit `sparky-mouse`) carries
+  them out and draws the ring and the close button. `mousetrack.py` (`.venv-kbd`) reads the camera. It needs the
+  `desk` extension, to find, move and switch windows.
+- **Gestures.** One finger points and holding still clicks; the thumb out as well right clicks; two fingers scroll; a
+  fist drags the window, or throws it; a sideways sweep of the open hand switches windows; two pointing hands zoom;
+  both palms held open close it. All but pointing and clicking can be turned off (`mouse_gestures`).
+- **Per application.** The window under the pointer picks a profile, which changes what a zoom and a fist do: KiCad's
+  editors pan and its 3D viewer and Bambu Studio turn the model. Add your own with `mouse_apps`.
+- **Safety.** A mouse button is held only while a fist turns or pans a view, and every way that can end releases it,
+  including the process dying (the desktop session goes with it). Nothing moves on a locked screen. It closes itself
+  after `mouse_idle_seconds` without a hand.
+- **One camera.** The mouse and the keyboard are never up together: starting one closes the other. The radio and the
+  sessions viewer stay on screen without the camera and can be clicked with the mouse.
 
 ## Design findings worth keeping
 

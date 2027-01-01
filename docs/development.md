@@ -8,9 +8,12 @@
 | `desk/`, `bin/desk`, `extension/desk@iron-mind.ai/`, `skill/desk/` | The desktop-control toolkit |
 | `extension/sparky@iron-mind.ai/` | The shell extension: `extension.js`, `face.js` (Cairo orb), `face-gpu.js` (shader orb) |
 | `sparky/kbd.py`, `kbdlayout.py`, `desk/inject.py`, `extension/…/keyboard.js` | The virtual keyboard (see [architecture](architecture.md#the-virtual-keyboard)); runs in `.venv-kbd` |
+| `sparky/mouse.py`, `mouseapp.py`, `mousetrack.py` | The hand mouse (`sparky mouse`): gestures (tested in `tests/test_mouse.py`), what they mean per application (`mouseprofiles.py`), the process that drives the desktop, the camera reader. `SPARKY_MOUSE_SIM=1` takes made-up hands from its socket, `SPARKY_MOUSE_DRY=1` only logs what it would do |
+| `sparky/radio.py`, `radioapp.py`, `radioview.py`, `radiotrack.py` | The radio (see [architecture](architecture.md#the-radio)) |
+| `sparky/sessions.py`, `sessionsapp.py`, `sessionsview.py`, `assets/fonts/` | The sessions viewer and its fonts (SIL OFL, licences beside them); look in [brandbook.md](brandbook.md) and [radio-brandbook.md](radio-brandbook.md) |
 | `sparky/mail.py` | Requests by email and `sparky mail` (see [architecture](architecture.md#requests-by-email)) |
 | `bin/sparky` | The command-line client (system Python, no dependencies) |
-| `tools/` | `face-lab.js` (orb test window), `face-bench*.js` (frame cost), `render-images.js` (README images), `gen-config-docs.py`, `make-sounds.py` |
+| `tools/` | `face-lab.js` (orb test window), `face-bench*.js` (frame cost), `render-images.js` (README images), `gen-config-docs.py`, `make-sounds.py`, `radio-render.py` and `sessions-render.py` (those windows as PNGs) |
 | `tests/` | Unit tests that need no audio hardware or desktop |
 | `docs/` | These documents. `docs/configuration.md` and `config.example.toml` are generated |
 

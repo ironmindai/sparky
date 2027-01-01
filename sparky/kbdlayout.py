@@ -255,6 +255,44 @@ def index_extended(lm, aspect=4 / 3):
     return d(0, 8) > d(0, 6) * 1.12 and d(0, 8) > d(0, 5) * 1.5
 
 
+# -- only a hand near the camera presses -------------------------------------------------------------
+HAND_MIN_SIZE = 0.07        # smallest palm, as a fraction of the picture's height, that may press (about 1 to 1.5 m)
+HAND_KEEP = 0.8             # ... and a hand already accepted stays so down to this share of it
+HAND_MEMORY = 0.5           # seconds an accepted hand is remembered through pictures that miss it
+HAND_REACH = 0.25           # how far (in picture heights) its wrist may have moved and still be the same hand
+
+
+def hand_size(lm, aspect=4 / 3):
+    """How big the palm looks, as a fraction of the picture's height. The longest of several spans across the
+    palm, so that bending the fingers does not change it and turning the hand changes it little."""
+    return max(math.hypot((lm[a][0] - lm[b][0]) * aspect, lm[a][1] - lm[b][1])
+               for a, b in ((0, 5), (0, 9), (0, 17), (5, 17)))
+
+
+class HandGate:
+    """Which of the hands in a picture are near enough to press. A person far back in the room can be taken for
+    a small hand. With hysteresis, so that a hand at about the limit does not flicker in and out."""
+
+    def __init__(self, min_size=HAND_MIN_SIZE):
+        self.min_size = min_size        # 0 lets every hand through
+        self.near = []                  # (wrist x, wrist y, when) of the hands accepted lately
+
+    def update(self, hands, now, aspect=4 / 3):
+        """`hands` is a list of landmark lists as for hand_size; returns one True or False for each."""
+        self.near = [n for n in self.near if now - n[2] <= HAND_MEMORY]
+        verdicts, accepted = [], []
+        for lm in hands:
+            size, x, y = hand_size(lm, aspect), lm[0][0] * aspect, lm[0][1]
+            known = [n for n in self.near if math.hypot(n[0] - x, n[1] - y) <= HAND_REACH]
+            ok = size >= self.min_size or bool(known) and size >= self.min_size * HAND_KEEP
+            verdicts.append(ok)
+            self.near = [n for n in self.near if n not in known]       # one that is now too small must earn it again
+            if ok:
+                accepted.append((x, y, now))
+        self.near += accepted
+        return verdicts
+
+
 # -- from the camera to the keyboard -------------------------------------------------------------
 # The camera sees you from the front, so the picture is mirrored (your right hand is on the right of the
 # keyboard). Only the middle of the picture counts: the keyboard box is stretched over the region a hand

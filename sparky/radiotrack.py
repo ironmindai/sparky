@@ -24,6 +24,8 @@ IDLE_EVERY = 8      # ... and every eighth while there is none
 def main():
     ap = argparse.ArgumentParser(prog='sparky.radiotrack')
     ap.add_argument('--camera', choices=['auto', 'rgb', 'ir'], default='auto')
+    ap.add_argument('--every', type=int, default=EVERY, help='with a hand in view, look at every this-many-th picture')
+    ap.add_argument('--idle-every', type=int, default=IDLE_EVERY, help='... and without one')
     args = ap.parse_args()
     if args.camera == 'auto' and not os.path.exists(IR['device']):
         args.camera = 'rgb'             # no infrared camera here: a dim room must not leave us looking for one
@@ -31,7 +33,7 @@ def main():
     if problem:
         print(json.dumps({'error': problem}), flush=True)
         return 1
-    cam = Camera(args.camera, every=EVERY, idle_every=IDLE_EVERY, hands=1, rest_when_still=True, sparse=True)
+    cam = Camera(args.camera, every=max(1, args.every), idle_every=max(1, args.idle_every), hands=1, rest_when_still=True, sparse=True)
     news = threading.Event()
     cam.notify = news.set
     cam.start()

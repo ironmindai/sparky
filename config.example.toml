@@ -72,11 +72,13 @@
 # wake_model = true   # restart to apply
 
 # The face on the desktop (drawn by the extension): auto | companion | ambient | hidden. auto = a 
-# small orb in the bottom-right corner while Sparky is engaged, the whole screen after 
-# face_idle_seconds without you touching the machine, nothing otherwise.
+# small orb in the middle of the desktop while Sparky is engaged (or dancing to the radio), 
+# nothing otherwise. ambient = the whole screen.
 # face = "auto"
 
-# face_idle_seconds = 120
+# Keep the small orb above application windows. Off, it is part of the desktop: any window covers 
+# it. `sparky face top` and `sparky face under` switch it.
+# face_on_top = false
 
 # The orb's colour: amber, cyan, violet, green, red, pink, white, or a hex code like "#ff8800". 
 # Applies at once (`sparky set face_color violet`).
@@ -177,14 +179,48 @@
 # session.
 # keyboard_peek = false
 
+# How near the camera a hand must be to press anything on the keyboard or the radio: the smallest 
+# palm that counts, as a fraction of the camera picture's height. Raise it if someone far off 
+# still presses things, lower it if a hand close by is ignored; 0 turns this off. Read when the 
+# hand tracker starts.
+# hand_min_size = 0.07
+
 # The on-screen radio (`sparky radio`, worked by hand like the keyboard). Its stations, the first 
 # six on the preset buttons; empty means the built-in ones (sparky/radio.py). Each is { name = 
 # "...", url = "...", short = "button label", kind = "chill", say = "as spoken", dial = "105.1" }; 
 # name and url are required.
 # radio_stations = []
 
+# The UK and Israel banks of presets (the flag buttons; radio_stations above is the Sweden one), 
+# in the same form; empty means the built-in ones.
+# radio_stations_uk = []
+
+# radio_stations_israel = []
+
 # Seconds to hold a fingertip on a control of the radio to press it.
 # radio_dwell = 0.8
 
-# How wide the radio is on screen, in pixels (it is half as tall).
+# How wide the radio is on screen, in pixels (a little over half as tall).
 # radio_size = 780
+
+# The hand mouse (`sparky mouse`): seconds to hold the pointer still to click.
+# mouse_dwell = 0.9
+
+# Its extra gestures; leave one out to turn it off. rightclick: thumb out while pointing. scroll: 
+# two fingers. grab: a fist drags a window. throw: let go while moving (half screen, maximise, 
+# minimise). swipe: open hand switches windows. zoom: two pointing hands. palms: both hands open 
+# and still closes the mouse.
+# mouse_gestures = ["rightclick", "scroll", "grab", "throw", "swipe", "zoom", "palms"]
+
+# Two-finger scrolling moves the page with the fingers, as on a touch screen; false: like a mouse 
+# wheel.
+# mouse_scroll_natural = true
+
+# It closes itself after this many seconds without a hand in view (0: never).
+# mouse_idle_seconds = 600
+
+# What a two-hand zoom and a fist do in particular applications, on top of the built-in ones for 
+# KiCad and Bambu Studio. Each is { name = "...", wm_class = "...", title = "...", zoom = [], drag 
+# = "middle", hold = [], verb = "pan" }; wm_class or title is required. All settings: 
+# sparky/mouseprofiles.py.
+# mouse_apps = []

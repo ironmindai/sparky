@@ -4,7 +4,8 @@
 
 The window goes through XWayland on purpose: a Wayland client may not say where its window goes, and the radio
 must go to a corner when asked. It stays above other windows and never takes the keyboard focus. While the
-virtual keyboard is up it hides and ends its hand tracker (the camera is the keyboard's); the music plays on.
+virtual keyboard or the sessions viewer is up it hides and ends its hand tracker (the camera is theirs);
+the music plays on. While the hand mouse is on it stays on screen and ends its tracker: the mouse clicks it.
 
 For tests: SPARKY_RADIO_SIM=1 takes fingertips from the socket ({"cmd": "tips", "tips": [[x, y]]}) and never
 touches the camera; SPARKY_RADIO_SILENT=1 plays into nothing and says nothing.
@@ -29,8 +30,8 @@ gi.require_version('Gst', '1.0')
 from gi.repository import Gdk, Gio, GLib, Gst, Gtk      # noqa: E402
 
 from sparky import radio                                # noqa: E402
-from sparky.kbd import camera_claimed                   # noqa: E402
-from sparky.radioview import View                       # noqa: E402
+from sparky.kbd import MOUSE_CLAIM, VIEWER_CLAIM, camera_claimed      # noqa: E402
+from sparky.radioview import SONG, View                 # noqa: E402
 
 SIM = bool(os.environ.get('SPARKY_RADIO_SIM'))
 SILENT = bool(os.environ.get('SPARKY_RADIO_SILENT'))
@@ -50,17 +51,46 @@ class Player:
         self.bin.set_property('flags', 0x02 | 0x10)         # audio and software volume only
         if SILENT:
             self.bin.set_property('audio-sink', Gst.ElementFactory.make('fakesink'))
+        self.on_level = None                                # told the loudness, about 20 times a second
+        meter = Gst.ElementFactory.make('level')            # before the volume: beats show however quiet it is
+        if meter:
+            meter.set_property('interval', 50 * Gst.MSECOND)
+            self.bin.set_property('audio-filter', meter)
         self.bin.connect('source-setup', self._source)
+        self.bin.connect('deep-element-added', self._element)
         bus = self.bin.get_bus()
         bus.add_signal_watch()
         bus.connect('message', self._message)
         self.url = None
         self.title, self.state, self.level = '', 'stopped', 60
+        self.icy, self.stream = False, 0    # titles come from the ICY demuxer; which start of a stream this is
         self.duck_until, self.retries, self.retry_id = 0.0, 0, 0
 
     def _source(self, playbin, source):
         if source.find_property('user-agent'):
             source.set_property('user-agent', 'sparky-radio (GStreamer)')
+
+    def _element(self, playbin, sub_bin, element):
+        """A shoutcast stream's song titles are read where they are taken out of it: the tags that reach the bus
+        are merged on the way and keep the first title for ever."""
+        factory = element.get_factory()
+        if factory and factory.get_name() == 'icydemux':
+            self.icy = True
+            element.connect('pad-added', lambda demux, pad: pad.add_probe(
+                Gst.PadProbeType.EVENT_DOWNSTREAM, self._event, self.stream))
+
+    def _event(self, pad, info, stream):
+        """On the streaming thread: hand a new title over to the main loop."""
+        event = info.get_event()
+        if event.type == Gst.EventType.TAG:
+            ok, title = event.parse_tag().get_string('title')
+            GLib.idle_add(self._titled, stream, title if ok else '')
+        return Gst.PadProbeReturn.OK
+
+    def _titled(self, stream, title):
+        if stream == self.stream and self.url:      # not a late one from the station just left
+            self.title = title
+        return False
 
     def play(self, url):
         self.url, self.retries = url, 0
@@ -70,6 +100,7 @@ class Player:
         self._cancel_retry()
         self.title, self.state = '', 'tuning'
         self.bin.set_state(Gst.State.NULL)
+        self.icy, self.stream = False, self.stream + 1
         self.bin.set_property('uri', self.url)
         self._apply()
         self.bin.set_state(Gst.State.PLAYING)
@@ -77,6 +108,7 @@ class Player:
     def stop(self):
         self._cancel_retry()
         self.url, self.title, self.state = None, '', 'stopped'
+        self.stream += 1
         self.bin.set_state(Gst.State.NULL)
 
     def volume(self, value):
@@ -100,15 +132,26 @@ class Player:
 
     def _message(self, bus, msg):
         t = msg.type
-        if t == Gst.MessageType.STATE_CHANGED and msg.src == self.bin:
-            if msg.parse_state_changed()[1] == Gst.State.PLAYING:
+        # Never read msg.src: it may be the audio sink playbin is still setting up, not yet given a parent, and
+        # Python taking a reference to such an object frees it under playbin (a segfault). Ask playbin instead.
+        if t == Gst.MessageType.STATE_CHANGED:
+            if self.url and self.bin.get_state(0)[1] == Gst.State.PLAYING:
                 self.state, self.retries = 'on air', 0
-        elif t == Gst.MessageType.TAG:
+        elif t == Gst.MessageType.ELEMENT and self.on_level:
+            data = msg.get_structure()
+            if data and data.get_name() == 'level':
+                rms = data.get_value('rms')
+                if rms:
+                    self.on_level(max(-90.0, sum(rms) / len(rms)))
+        elif t == Gst.MessageType.TAG and not self.icy:     # HLS and the like; shoutcast: see _element
             ok, title = msg.parse_tag().get_string('title')
-            if ok:                              # some stations send a bare "-" between songs
-                self.title = title.strip()[:120] if any(c.isalnum() for c in title) else ''
+            if ok:
+                self.title = title
         elif t in (Gst.MessageType.ERROR, Gst.MessageType.EOS) and self.url:
-            why = msg.parse_error()[0].message if t == Gst.MessageType.ERROR else 'the stream ended'
+            try:
+                why = msg.parse_error()[0].message if t == Gst.MessageType.ERROR else 'the stream ended'
+            except UnicodeDecodeError:                      # the retry below must happen whatever the text is
+                why = 'an error that cannot be read'
             print(f'sparky-radio: {self.url}: {why}', file=sys.stderr, flush=True)
             self.bin.set_state(Gst.State.NULL)
             self.state = 'no signal'
@@ -142,8 +185,8 @@ def announce(player, text):
 class Tracker:
     """The camera process, running only while the set is on screen."""
 
-    def __init__(self, on_line, camera='auto'):
-        self.on_line, self.camera = on_line, camera
+    def __init__(self, on_line, camera='auto', options=(), module='sparky.radiotrack'):
+        self.on_line, self.camera, self.options, self.module = on_line, camera, list(options), module
         self.proc, self.watch, self.buf = None, 0, b''
         self.failed = 0.0
 
@@ -154,7 +197,7 @@ class Tracker:
             self.on_line({'error': 'hand tracking is not installed: run ./install.sh'})
             self.failed = time.monotonic()
             return
-        self.proc = subprocess.Popen([PYTHON, '-m', 'sparky.radiotrack', '--camera', self.camera], cwd=radio.ROOT,
+        self.proc = subprocess.Popen([PYTHON, '-m', self.module, '--camera', self.camera, *self.options], cwd=radio.ROOT,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.buf = b''
         self.watch = GLib.io_add_watch(self.proc.stdout.fileno(), GLib.PRIORITY_DEFAULT,
@@ -202,11 +245,15 @@ class App:
         self.size = int(cfg.get('radio_size', SIZE))
         self.tracker = None if SIM else Tracker(self.seen, str(cfg.get('keyboard_camera', 'auto')))
         self.tips, self.skel, self.stamp, self.error = [], [], 0.0, None
-        self.yielded = False                # the keyboard has the camera
+        self.yielded = False                # the keyboard or the sessions viewer has the camera
         self.locked = False                 # the screen is locked or blanked: nobody can see the set
+        self.by_mouse = False               # the hand mouse is on: it has the camera, and clicks the set itself
         self.shown_at = 0.0
         self.placed = None
         self.drawn = None
+        self.followers = []                 # the shell extension: told when music plays, and how loud
+        self.told = False
+        self.player.on_level = self.level
         self.window = self.make_window()
 
     # -- window --------------------------------------------------------------------------------
@@ -276,6 +323,8 @@ class App:
 
     # -- what is shown -------------------------------------------------------------------------
     def status(self, fresh):
+        if self.by_mouse:
+            return 'click a control with the hand mouse'
         if self.error:
             return 'no camera'
         if not SIM and not self.stamp:
@@ -287,8 +336,8 @@ class App:
     def snapshot(self):
         r = self.radio
         fresh = time.monotonic() - self.stamp < STALE
-        return {'stations': r.stations, 'index': r.index, 'playing': r.playing, 'volume': r.volume,
-                'state': self.player.state if r.playing else 'stopped', 'title': self.player.title,
+        return {'stations': r.stations, 'country': r.country, 'index': r.index, 'playing': r.playing, 'volume': r.volume,
+                'state': self.player.state if r.playing else 'stopped', 'title': r.song,
                 'tips': getattr(self, 'frame_tips', []), 'skel': self.skel if fresh else [],
                 'status': self.status(fresh)}
 
@@ -313,9 +362,14 @@ class App:
         elif not self.yielded:
             self.place()
 
+    def claimed(self):
+        """The virtual keyboard and the sessions viewer come before the set."""
+        return camera_claimed() or camera_claimed(VIEWER_CLAIM)
+
     def tick(self):
         now = time.monotonic()
-        claimed = camera_claimed()
+        self.party()
+        claimed = self.claimed()
         if claimed != self.yielded:
             self.yielded = claimed
             if claimed:
@@ -332,8 +386,14 @@ class App:
             if self.tracker:
                 self.tracker.stop()
             return True
+        by_mouse = camera_claimed(MOUSE_CLAIM)
+        if by_mouse != self.by_mouse:
+            self.by_mouse = by_mouse
+            self.engine.pointers.clear()
+            self.tips, self.skel, self.stamp, self.error = [], [], 0.0, None
+            self.shown_at = now             # a hand may still be up when the camera comes back
         if self.tracker:
-            self.tracker.start()
+            self.tracker.stop() if by_mouse else self.tracker.start()
         points = self.tips if now - self.stamp < STALE else []
         frame, actions = self.engine.update(points, now)
         self.frame_tips = frame['tips']
@@ -349,6 +409,10 @@ class App:
         if key != self.drawn or self.view.animating(now):
             self.drawn = key
             self.area.queue_draw()
+        elif self.view.scrolling(now):      # a long song title moving: only its strip needs painting
+            sx, sy = self.area.get_allocated_width() / radio.WIDTH, self.area.get_allocated_height() / radio.HEIGHT
+            x, y, w, h = SONG
+            self.area.queue_draw_area(int(x * sx), int(y * sy), int(w * sx) + 2, int(h * sy) + 2)
         return True
 
     def watch_screen(self):
@@ -371,6 +435,40 @@ class App:
         self.locked = bool(locked)
         self.engine.pointers.clear()
         self.stamp, self.shown_at = 0.0, time.monotonic()
+
+    # -- the party -----------------------------------------------------------------------------
+    def sounding(self):
+        return self.radio.playing and not self.radio.closed and self.player.state == 'on air'
+
+    def tell(self, conn, event):
+        """Without ever waiting: a follower that does not keep up is dropped (it connects again)."""
+        line = (json.dumps(event) + '\n').encode()
+        try:
+            if conn.send(line, socket.MSG_DONTWAIT) == len(line):
+                return
+        except OSError:
+            pass
+        self.followers.remove(conn)
+        try:
+            conn.shutdown(socket.SHUT_RDWR)     # its watch in receive() sees the end and closes it
+        except OSError:
+            pass
+
+    def follow(self, conn):
+        self.followers.append(conn)
+        self.told = self.sounding()
+        self.tell(conn, {'type': 'playing', 'on': self.told})
+
+    def party(self):
+        on = self.sounding()
+        if on != self.told:
+            self.told = on
+            for conn in list(self.followers):
+                self.tell(conn, {'type': 'playing', 'on': on})
+
+    def level(self, db):
+        for conn in list(self.followers):
+            self.tell(conn, {'type': 'level', 'db': round(db, 1)})
 
     # -- the socket ----------------------------------------------------------------------------
     def listen(self):
@@ -397,6 +495,9 @@ class App:
             *lines, buf[0] = (buf[0] + data).split(b'\n')
             for line in lines:
                 msg = json.loads(line)
+                if msg.get('cmd') == 'subscribe':
+                    self.follow(conn)
+                    continue
                 if msg.get('cmd') == 'tips' and SIM:
                     self.seen(msg)
                     continue
@@ -408,12 +509,15 @@ class App:
                     if ok and msg.get('cmd') in ('open', 'place') and not self.yielded:
                         self.show()
                     if ok and self.yielded and msg.get('cmd') in ('open', 'play', 'station', 'next', 'prev'):
-                        text += ' (the set is hidden while the keyboard is up)'
+                        by = 'keyboard' if camera_claimed() else 'sessions viewer'
+                        text += f' (the set is hidden while the {by} is up)'
                     reply = {'ok': ok, 'text': text}
                 conn.sendall((json.dumps(reply) + '\n').encode())
                 self.after_command()
             return not self.radio.closed
         except (OSError, ValueError, AttributeError):
+            if conn in self.followers:
+                self.followers.remove(conn)
             conn.close()
             return False
 
@@ -422,7 +526,7 @@ class App:
         self.listen()
         self.watch_screen()
         radio.stop_old_unit()               # never two stations at once
-        self.yielded = camera_claimed()
+        self.yielded = self.claimed()
         if not self.yielded:
             self.show()
         GLib.timeout_add(33, self.tick)

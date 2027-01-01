@@ -16,7 +16,7 @@ from sparky.radioview import View
 out = sys.argv[1] if len(sys.argv) > 1 else '.'
 os.makedirs(out, exist_ok=True)
 base = {'stations': radio.STATIONS, 'index': 0, 'playing': True, 'volume': 60, 'state': 'on air',
-        'title': 'Artist Name - A Song With A Fairly Long Title', 'tips': [], 'skel': [],
+        'title': 'Dire Straits - Brothers In Arms', 'tips': [], 'skel': [],
         'status': 'hold a finger up to the camera'}
 
 
@@ -30,6 +30,9 @@ shots = {
     'stopped': {'playing': False, 'state': 'stopped', 'index': 4, 'title': '', 'volume': 30},
     'preset': {'tips': [tip('preset:2', 0.65)], 'status': 'hover on a control'},
     'knob': {'tips': [tip('volup', 0.7)], 'index': 5, 'status': 'hover on a control', 'volume': 90},
+    'uk': {'country': 'uk', 'stations': radio.STATIONS_UK, 'index': 3, 'tips': [tip('country:israel', 0.6)]},
+    'israel': {'country': 'israel', 'stations': radio.STATIONS_ISRAEL, 'index': 0, 'title': 'עידן רייכל - ממעמקים (Live)'},
+    'long': {'title': 'P3 med Annie Widman, nu spelas Axel Ruby & Knut - Sweat Lodge'},
     'off': {'tips': [tip('close', 0.6)], 'state': 'tuning', 'index': 1, 'title': ''},
 }
 W = 1000

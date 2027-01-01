@@ -16,6 +16,8 @@ extra API bill; it uses your Claude Code login.
 - **Full control of the machine.** It runs Claude Code with the shell and the bundled
   [`desk`](docs/desk.md) toolkit (screenshots, accessibility trees, mouse, keyboard, windows), so it can use
   any graphical app, not just terminals.
+- **Hands instead of a mouse.** A [hand-tracked mouse](#the-hand-mouse), a virtual keyboard, an on-screen radio
+  and a viewer for past conversations, all worked in front of the webcam without touching anything.
 - **Stays available during long tasks.** Installs, downloads and research go to background workers, several
   at once; it tells you when each one is done, or asks when it needs a decision.
 - **Natural local voice.** [Kokoro](https://github.com/thewh1teagle/kokoro-onnx) or
@@ -24,7 +26,8 @@ extra API bill; it uses your Claude Code login.
 - **Learns your voice.** A guided, ten-minute recording session teaches it your wake word and "stop" from
   a handful of samples, and it keeps learning from its own mistakes. No cloud, no huge dataset.
 - **A face that lives on the desktop.** A GPU-drawn orb (a shell extension, no window): a small companion
-  in the corner, or a full-screen ambient mode when you have been away. Colour is configurable.
+  in the middle of the desktop, under your windows, or a full-screen ambient mode when you ask for it.
+  Colour is configurable.
 - **Remembers, without resuming.** Every conversation is archived and searchable ("what did we decide
   yesterday?"), while each session starts fresh and fast.
 - **Yours to extend.** Point it at your own notes, scripts and tools with one markdown file. Nothing about
@@ -39,7 +42,7 @@ extra API bill; it uses your Claude Code login.
 |---|---|
 | OS | Linux with **systemd**, **PipeWire** and **GNOME Shell 49 or newer on Wayland** (developed and tested on GNOME 50). Ubuntu 25.10+ and Fedora 43+ ship GNOME 49 and should work; only Ubuntu 26.04 is tested. The voice assistant itself runs without GNOME, but the orb, the menu and `desk` need it. |
 | Claude Code | [Installed and logged in](https://docs.claude.com/en/docs/claude-code) (`claude` on your PATH). A Claude subscription or API access that Claude Code can use. |
-| Hardware | A microphone and speakers. Any modern x86-64 CPU; an i5 is plenty with the default models. A GPU is optional (NVIDIA, for faster transcription). |
+| Hardware | A microphone and speakers. Any modern x86-64 CPU; an i5 is plenty with the default models. A GPU is optional (NVIDIA, for faster transcription). A webcam for the hand mouse, keyboard and hand control (optional). |
 | Disk | About 1.5 GB: Python environment, speech models (Kokoro voice 450 MB, Whisper 140 MB). |
 | Language | English (the models are English-only). |
 
@@ -72,6 +75,11 @@ logged in, and run:
 sparky doctor           # a checklist of everything it needs
 ```
 
+The hand features need what `install.sh` puts in `.venv-kbd` (MediaPipe and the hand model) and a webcam;
+`v4l-utils` keeps the camera's frame rate up in dim light. The radio and sessions windows use GTK 3 with Cairo, and
+the radio plays through GStreamer: if a station stays silent, install your distribution's GStreamer "good" and "bad"
+plugin packages.
+
 Say **"Sparky, what time is it?"** The first answer takes a few seconds while Claude Code starts.
 
 ## Using it
@@ -86,6 +94,8 @@ Say **"Sparky, what time is it?"** The first answer takes a few seconds while Cl
 | "That will be all" / "goodbye" | Ends the conversation. |
 | "Sparky, show yourself / go full screen / hide" | Controls the orb. |
 | "Sparky, start the radio" / "close the radio" | Puts [the radio](#the-radio) on screen, or takes it away. |
+| "Sparky, give me the mouse" / "close the mouse" | Turns [the hand mouse](#the-hand-mouse) on or off. |
+| "Sparky, show my sessions" | Puts [past conversations](#sessions-on-screen) on screen. |
 | "Sparky, what did we talk about yesterday?" | Searches its archive of past conversations. |
 | "Sparky, install Bambu Studio" (anything slow) | Starts a background job, says so, and reports when it is done. |
 | "Sparky, what are you working on?" / "cancel the install" | Lists the running jobs / cancels one (or "cancel everything"). |
@@ -100,7 +110,11 @@ sparky set voice_speed 1.1                      # change a setting (saved)
 sparky quiet on | off | for 2h                  # stop listening entirely, for a while
 sparky set quiet_hours 22:00-07:00              # ...or every night
 sparky face show | full | hide | auto | away    # the orb
+sparky face top | under                         # keep it above windows, or behind them (default)
 sparky radio [play rock | next | stop | close]  # the on-screen radio
+sparky sessions [search WORDS | open 3 | close] # past conversations on screen
+sparky mouse [--close]                          # the hand-tracked mouse
+sparky keyboard                                 # a hand-tracked keyboard, for passwords
 sparky history list --date yesterday            # past conversations
 sparky job list | show 3 | cancel 3             # background jobs (also: start, answer)
 sparky mail list | read 12 | status             # its own mailbox, if set up (see Email)
@@ -112,11 +126,13 @@ sparky doctor
 
 A shell extension draws it directly on the desktop, with no window, and clicks pass through it.
 
-- **companion:** a small orb in the bottom-right corner while Sparky is listening, thinking or speaking.
-- **ambient:** after two minutes without keyboard or mouse input it takes over the screen, dimmed, with a clock
-  and Sparky's last words, like a screensaver. It steps aside as soon as you touch the machine or something opens.
+- **companion:** a small orb in the middle of the desktop while Sparky is listening, thinking or speaking. It lies
+  under your windows unless you ask for it on top (`sparky face top`, back with `sparky face under`).
+- **ambient:** only when you ask for it (`sparky face full`, or "go full screen"), it takes over the screen,
+  dimmed, with a clock and Sparky's last words. It steps aside as soon as you touch the machine or something
+  opens, and comes back once that is closed. There is no full-screen look while the radio is on screen.
 - `sparky set face_color violet` (amber, cyan, violet, green, red, pink, white, or `"#ff8800"`),
-  `face_idle_seconds`, and `face_renderer` (`gpu` shader, or `cairo` for machines without usable graphics).
+  and `face_renderer` (`gpu` shader, or `cairo` for machines without usable graphics).
   Details in [docs/configuration.md](docs/configuration.md) and [docs/architecture.md](docs/architecture.md).
 
 While it listens to you the orb turns into an ear, and while your words are being turned into text it
@@ -125,11 +141,51 @@ becomes lines of writing.
 ## The radio
 
 `sparky radio` (or ask for it) puts a retro car radio on the screen. You work it without touching anything: hold
-a fingertip over a button (presets, play and stop, tuning, volume, off) and the camera sees it; a mouse works
-too. It comes with internet stations from Sweden and SomaFM; set your own with `radio_stations`. By voice or
-from a terminal: `sparky radio play rock`, `next`, `prev`, `stop`, `volume up`, `place top-right`, `close`.
+a fingertip over a button (presets, country flags, play and stop, tuning, volume, off) and the camera sees it; a mouse works
+too. Only a hand near the camera counts (`hand_min_size`). The three flags (Swedish, British, Israeli) each put their country on the six presets, the one in use lit: Sweden
+(Swedish stations and SomaFM), the UK and Israel; set your own with `radio_stations`, `radio_stations_uk` and
+`radio_stations_israel`. While music plays, the orb in the middle of the desktop throws a party to the beat. While the radio is up, playing or not, the orb never goes full screen (not even with `sparky face full`) and stays under your windows, so it cannot cover the buttons. By voice or
+from a terminal: `sparky radio play rock`, `country uk`, `next`, `prev`, `stop`, `volume up`, `place top-right`, `close`.
 It uses the same hand tracker as the virtual keyboard (`.venv-kbd`), and hands the camera over while the
 keyboard is up. The camera is on only while the set is visible, and its pictures are never stored.
+
+The dial shows the song when the stream says what it is (a long one scrolls; Hebrew reads right to left), and
+`sparky radio status` includes it. It is never spoken. With the built-in stations: the Swedish bank all send
+something (P3 and P4 the show, sometimes with the song); in the UK, Capital FM, Radio X, Classic FM and Smooth
+Chill send songs, LBC only its slogan and presenter, the BBC World Service nothing useful; none of the Israeli
+stations send any (checked December 2026).
+
+## The hand mouse
+
+`sparky mouse` (or "give me the mouse") lets you work the desktop with a hand in front of the webcam.
+
+| Gesture | Does |
+|---|---|
+| Index finger up | Moves the pointer. Hold it still to click. |
+| Index finger up, thumb out (an L) | Hold still to **right click**. |
+| Index and middle fingers up | Scroll, up, down or sideways. |
+| Fist | Drags the window under the pointer. Let go while moving to throw it: sideways for that half of the screen, up to maximise, down to minimise. |
+| Open hand, quick sideways sweep | Switches window. |
+| Both hands pointing, apart or together | Zooms. |
+| Both palms open and still, or the "close" button (bottom right) | Closes the mouse. |
+
+**Per application:** in KiCad's editors a fist pans the drawing, and in KiCad's 3D viewer and Bambu Studio it turns
+the model (on the title bar it still moves the window); zoom uses each program's own wheel binding. These assume the
+programs' default mouse settings. Add or change profiles with `mouse_apps`, and see `sparky/mouseprofiles.py`.
+
+Settings: `mouse_dwell`, `mouse_gestures` (turn gestures off), `mouse_scroll_natural`, `mouse_idle_seconds`,
+`hand_min_size`. It uses the keyboard's hand tracker (`.venv-kbd`) and needs the `desk` GNOME extension. The mouse
+and the keyboard are never up together; starting one closes the other. Camera pictures are never stored.
+
+## Sessions on screen
+
+`sparky sessions` (or "show my sessions") lists earlier conversations, newest first and numbered, and returns at
+once. By voice or from a terminal: `open 3`, `search radio`, `date yesterday` (a weekday or a date), `clear`,
+`scroll down`, `back`, `status`, `close`. Or point a finger at the camera: a cursor follows it, and holding it on a
+row or button for a moment presses it (the big arrows scroll, and repeat while held). The hand works this window
+only. It shares the radio's hand tracker (`.venv-kbd`): the radio hides while the viewer is up (its music plays
+on), and the virtual keyboard comes before both. `sparky sessions hands off` (or `--no-hands`) keeps the camera
+off. Conversations are only read, never changed or resumed.
 
 ## Email
 
@@ -234,6 +290,7 @@ choices are in [docs/architecture.md](docs/architecture.md).
 
 ## License and credits
 
-[MIT](LICENSE). Built on Claude Code, faster-whisper, Piper, Kokoro, the
+[MIT](LICENSE). The fonts in `assets/fonts` are under the SIL Open Font License (see the `OFL.txt` beside each).
+The IronMind AI name and logo are not covered by the MIT licence; the logo is not in this repository. Built on Claude Code, faster-whisper, Piper, Kokoro, the
 openWakeWord project's speech-feature models (downloaded at install time under their own licence), PipeWire
 and GNOME Shell. See [docs/architecture.md](docs/architecture.md#credits).

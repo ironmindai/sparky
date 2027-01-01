@@ -14,7 +14,10 @@ Start with `sparky doctor`: it checks everything below and says what to fix. Log
 | It reacts to things that are not its name | Choose *Retrain from my room* in the menu after it has collected some mistakes, or raise `min_loudness`. |
 | Slow to react | Use `whisper_model = "base.en"` (the default), `skip_room_talk = true`, and a less busy room. `journalctl` lines starting `->` show the time of each step after you stopped talking. |
 | Top-bar menu or orb missing | Extensions load only at login on Wayland: log out and in. Then `gnome-extensions list --enabled`. Errors: `journalctl --user -b -t gnome-shell`. |
-| The orb stutters or the desktop is slow | Set `face_renderer = "cairo"` (restart the face by `sparky face hide` then `show`). If CPU stays high in ambient mode, use a smaller `face_idle_seconds` window or `sparky face hide`. |
+| The orb stutters or the desktop is slow | Set `face_renderer = "cairo"` (restart the face by `sparky face hide` then `show`). If CPU stays high in ambient mode, leave it with `sparky face auto` or `sparky face hide`. |
+| The hand mouse, radio or sessions viewer ignores my hand | `sparky doctor` shows whether hand tracking is installed (`./install.sh`) and there is a camera. The hand must be near the camera (`hand_min_size`). Logs: `journalctl --user -u sparky-mouse` (or `sparky-radio`, `sparky-sessions`). |
+| The hand mouse does not start or cannot drag windows | It needs the `desk` extension: run `./install.sh`, log out and in. |
+| A fist or zoom does the wrong thing in an application | Add or override its profile with `mouse_apps` (`sparky/mouseprofiles.py` explains the fields). |
 | Voice training says it cannot hear me | The echo-cancelled microphone is not running, or the input is muted. Check `sparky doctor`. |
 | `desk` finds no elements in an app | Chrome and Electron publish no accessibility tree by default; use `desk shot` and coordinates. See `skill/desk/kb/`. |
 | High CPU in the daemon | A busy room makes it transcribe often. Keep `skip_room_talk = true`, use a smaller Whisper model, or raise `min_loudness`. |

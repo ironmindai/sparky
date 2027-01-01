@@ -29,16 +29,23 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 
-from sparky.kbdlayout import Engine, index_extended, to_keyboard, to_keyboard_free
+from sparky.kbdlayout import HAND_MIN_SIZE, Engine, HandGate, index_extended, to_keyboard, to_keyboard_free
 from sparky.kbdplace import PLACES, choose
 
 SOCKET = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-kbd.sock')
 # Locked while the keyboard runs: the on-screen radio (sparky/radioapp.py) then lets go of the camera and hides.
 CAMERA_CLAIM = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-camera.lock')
+# Locked while the sessions viewer is up (sparky/sessionsapp.py): the radio yields to it in the same way.
+VIEWER_CLAIM = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-viewer.lock')
+# Locked while the hand mouse is on (sparky/mouseapp.py): the radio and the viewer let go of the camera but stay on
+# screen, to be clicked with it. A keyboard closes the mouse: it takes CAMERA_CLAIM, which the mouse watches.
+MOUSE_CLAIM = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'sparky-mouse.lock')
 MODEL = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'),
                      'sparky', 'models', 'hand_landmarker.task')
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'sparky', 'config.toml')
 TICK = 1 / 30
 IDLE = 45               # seconds with no hand and no press before it gives up
 STALE = 0.15            # a camera reading older than this no longer counts as a hand
@@ -59,6 +66,31 @@ def intel_graphics_only(root='/sys/class/drm'):
         with open(path) as f:
             vendors.add(f.read().strip())
     return vendors == {'0x8086'}
+
+
+def hand_min_size(path=CONFIG):
+    """`hand_min_size` from the config file. Read by the tracker itself, so the keyboard and the radio agree."""
+    try:
+        with open(path, 'rb') as f:
+            return float(tomllib.load(f).get('hand_min_size', HAND_MIN_SIZE))
+    except FileNotFoundError:
+        return HAND_MIN_SIZE
+    except (OSError, ValueError, TypeError) as e:
+        print(f'sparky-kbd: hand_min_size: {e}; using {HAND_MIN_SIZE}', file=sys.stderr, flush=True)
+        return HAND_MIN_SIZE
+
+
+def pointing_tips(hands, gate, now, aspect=4 / 3):
+    """Where the hands that may press are pointing, in keyboard units. `hands` as the tracker reports them."""
+    marks = [[(q.x, q.y) for q in hand] for hand in hands]
+    pts = []
+    for lm, near in zip(marks, gate.update(marks, now, aspect)):
+        # too small: too far from the camera to mean it. A fist or an edge-on hand: nobody is pointing.
+        if near and index_extended(lm):
+            p = to_keyboard(*lm[8])         # the tip of the index finger
+            if p:
+                pts.append(p)
+    return pts
 
 
 def v4l2_set(device, control, value):
@@ -113,11 +145,13 @@ class Camera(threading.Thread):
         self.every = every                  # with a hand in view, look at every this-many-th picture
         self.idle_every = idle_every        # ... and without one
         self.hands = hands                  # how many to follow (with 2, one hand in view still pays for the search)
+        self.gate = HandGate(hand_min_size())
         self.rest_when_still = rest_when_still      # no hand and nothing moving: do not search, but for now and then
         self.sparse = sparse                # decode only the pictures looked at (every one stands alone: MJPEG, raw)
         self.used = None
         self.delegate = None
         self.points, self.skels, self.stamp, self.fps, self.error = [], [], 0.0, 0.0, None
+        self.marks, self.aspect = [], 4 / 3     # every hand's 21 landmarks in picture fractions (sparky/mousetrack.py)
         self.notify = None          # called (from this thread) after each picture is read: the engine runs at once
         self.lag = 0.0              # seconds from the camera taking a picture to its hand being known
         self.stop = threading.Event()
@@ -207,17 +241,12 @@ class Camera(threading.Thread):
                     ms = max(int(time.monotonic() * 1000), last_ms + 1)
                     last_ms = ms
                     res = lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ms)
-                    pts = []
-                    # Every detected hand, pointing or not, goes to the overlay as a skeleton: it shows what the
-                    # tracker sees, which is how you know why a key is not reacting.
+                    # Every detected hand, pointing or not, near or far, goes to the overlay as a skeleton: it shows
+                    # what the tracker sees, which is how you know why a key is not reacting.
                     skels = [[round(v, 3) for q in hand for v in to_keyboard_free(q.x, q.y)] for hand in res.hand_landmarks]
-                    for hand in res.hand_landmarks:
-                        if not index_extended([(q.x, q.y) for q in hand]):
-                            continue                # a fist or an edge-on hand: nobody is pointing
-                        tip = hand[8]               # the tip of the index finger
-                        p = to_keyboard(tip.x, tip.y)
-                        if p:
-                            pts.append(p)
+                    pts = pointing_tips(res.hand_landmarks, self.gate, time.monotonic(), rgb.shape[1] / rgb.shape[0])
+                    self.marks = [[(q.x, q.y) for q in hand] for hand in res.hand_landmarks]
+                    self.aspect = rgb.shape[1] / rgb.shape[0]
                     self.points, self.skels, self.stamp = pts, skels, time.monotonic()
                     if self.notify:
                         self.notify()

@@ -5,6 +5,7 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -14,7 +15,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import Cairo from 'cairo';
 
-import {Orb} from './face.js';
+import {Orb, faceMode} from './face.js';
 import {GpuOrb} from './face-gpu.js';
 import {keysBox, KeyboardView} from './keyboard.js';
 import {GpuKeyboard} from './keyboard-gpu.js';
@@ -169,8 +170,13 @@ class Indicator {
 
 // ---------------------------------------------------------------------------
 // The face: Sparky's orb drawn straight onto the desktop, with no window.
-// Three looks: hidden, companion (a small widget in the bottom-right corner) and
-// ambient (the whole screen, dimmed, like a screensaver). Nothing here takes clicks.
+// Three looks: hidden, companion (a small orb in the exact middle of the screen) and
+// ambient (the whole screen, dimmed, only when asked for). Nothing here takes clicks.
+//
+// The small orb is part of the desktop: it sits just above the wallpaper, under every
+// window, unless "always on top" is on. The full-screen look covers the windows
+// either way. While the radio is up there is no full-screen look
+// and the small orb stays under the windows, so the radio can always be reached.
 // ---------------------------------------------------------------------------
 class FaceOverlay {
     constructor(renderer = 'gpu') {
@@ -195,8 +201,20 @@ class FaceOverlay {
             style: 'color: rgba(255,214,160,0.86); font-size: 15pt; max-width: 900px; text-align: center; padding-top: 14px;'}));
         this._text.add_child(this._clock);
         this._text.add_child(this._caption);
-        for (const a of [this._backdrop, this._area, this._gpuActor, this._text])
+        this._onTop = false;        // the "always on top" setting
+        this._lowered = false;      // asked to step aside for now, despite that setting
+        this._radio = false;        // the radio is up: nothing may cover it
+        this._raised = false;       // whether the orb is above the windows right now
+        this._layerTimer = null;
+        for (const a of [this._backdrop, this._text])
             Main.layoutManager.addTopChrome(a);
+        // The background group is the bottom of the window stack: what is in it shows on a clear desktop
+        // (and through the desktop-icons window) and is covered by any window.
+        for (const a of [this._area, this._gpuActor]) {
+            Main.layoutManager._backgroundGroup.add_child(a);
+            a.connect('destroy', () => this._stopLoop());       // at logout the shell takes the group down itself
+        }
+        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._relayout());
 
         this._area.connect('repaint', () => this._repaint());
         this._loop = null;          // a plain timer: a Clutter timeline would keep the whole shell redrawing
@@ -257,8 +275,80 @@ class FaceOverlay {
             const d = Math.round(Math.min(m.height * 0.9, m.width * 0.6, 980));
             return {x: Math.round(m.x + (m.width - d) / 2), y: Math.round(m.y + (m.height - d) / 2 - m.height * 0.05), disp: d, inner: gpu ? d : 340};
         }
-        const d = Math.round(Math.max(180, Math.min(230, m.height * 0.2))), margin = 18;
-        return {x: m.x + m.width - d - margin, y: m.y + m.height - d - margin, disp: d, inner: gpu ? d : 160};
+        // Centred on the monitor, not the work area: the wallpaper is, and its ring has to line up.
+        const d = Math.round(Math.max(180, Math.min(230, m.height * 0.2)));
+        return {x: Math.round(m.x + (m.width - d) / 2), y: Math.round(m.y + (m.height - d) / 2), disp: d,
+            inner: gpu ? d : 160};
+    }
+
+    // -- layering ----------------------------------------------------------------
+    setOnTop(on) {
+        if (on === this._onTop)
+            return;
+        this._onTop = on;
+        this._lowered = false;
+        this._updateLayer();
+    }
+
+    setLowered(on) {
+        if (on === this._lowered)
+            return;
+        this._lowered = on;
+        this._updateLayer();
+    }
+
+    setRadio(on) {
+        if (on === this._radio)
+            return;
+        this._radio = on;
+        this._updateLayer();
+    }
+
+    // `settle` (ms) puts off going down, so leaving full screen is seen to the end above the windows.
+    _updateLayer(settle = 0) {
+        if (this._layerTimer) {
+            GLib.source_remove(this._layerTimer);
+            this._layerTimer = null;
+        }
+        const top = this.mode === 'ambient' || (this._onTop && !this._lowered && !this._radio);
+        if (top || !settle) {
+            this._setRaised(top);
+            return;
+        }
+        this._layerTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, settle, () => {
+            this._layerTimer = null;
+            this._setRaised(false);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _setRaised(top) {
+        if (top === this._raised)
+            return;
+        this._raised = top;
+        let below = this._backdrop;
+        for (const a of [this._area, this._gpuActor]) {
+            if (top) {
+                Main.layoutManager._backgroundGroup.remove_child(a);
+                Main.layoutManager.addTopChrome(a);
+                Main.layoutManager.uiGroup.set_child_above_sibling(a, below);       // under the clock
+                below = a;
+            } else {
+                Main.layoutManager.removeChrome(a);
+                Main.layoutManager._backgroundGroup.add_child(a);
+            }
+        }
+    }
+
+    _relayout() {
+        const m = Main.layoutManager.primaryMonitor;
+        if (!m)
+            return;
+        this._view.remove_all_transitions();
+        this._place(this._geometry(this.mode === 'hidden' ? 'companion' : this.mode));
+        this._backdrop.set({x: m.x, y: m.y, width: m.width, height: m.height});
+        if (this.mode === 'ambient')
+            this._showText(true);
     }
 
     _place(g) {
@@ -276,7 +366,7 @@ class FaceOverlay {
     setMode(mode) {
         if (mode === this.mode)
             return;
-        const wasHidden = this.mode === 'hidden';
+        const wasHidden = this.mode === 'hidden', wasAmbient = this.mode === 'ambient';
         if (wasHidden && mode !== 'hidden') {
             // Pick the view for this appearance.
             this._active = this._renderer === 'gpu' && this._gpu && !this._broken ? 'gpu' : 'cairo';
@@ -285,6 +375,7 @@ class FaceOverlay {
                 this._gpu.maxPoints = 240;
         }
         this.mode = mode;
+        this._updateLayer(wasAmbient || this._layerTimer ? 950 : 0);
         const m = Main.layoutManager.primaryMonitor;
         const g = this._geometry(mode === 'hidden' ? 'companion' : mode);
         const view = this._view;
@@ -360,7 +451,8 @@ class FaceOverlay {
         if (this._loop)
             return;
         this._last = GLib.get_monotonic_time();
-        const ms = this._active === 'gpu' ? 16 : this._interval;
+        // A party can go on for hours: half the frame rate is plenty for it.
+        const ms = this._active !== 'gpu' ? this._interval : this._orb.partyOn ? 33 : 16;
         this._loop = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._frame();
             return this._loop ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
@@ -454,14 +546,27 @@ class FaceOverlay {
     setState(state) { this._orb.setState(state); }
     setLevels(out, inn) { this._orb.setLevels(out, inn); }
     pulse() { this._orb.pulse(); }
+    setMusic(db) { this._orb.setMusic(db); }
+
+    setParty(on) {
+        if (on === this._orb.partyOn)
+            return;
+        this._orb.setParty(on);
+        if (this._loop) {
+            this._stopLoop();
+            this._startLoop();
+        }
+    }
 
     destroy() {
         this._stopLoop();
-        for (const id of [this._clockTimer, this._captionTimer, this._statTimer]) {
+        Main.layoutManager.disconnect(this._monitorsId);
+        for (const id of [this._clockTimer, this._captionTimer, this._statTimer, this._layerTimer]) {
             if (id)
                 GLib.source_remove(id);
         }
         this._gpu?.detach();
+        this._setRaised(true);      // so all four are chrome again, and come out the same way
         for (const a of [this._backdrop, this._area, this._gpuActor, this._text]) {
             Main.layoutManager.removeChrome(a);
             a.destroy();
@@ -470,46 +575,43 @@ class FaceOverlay {
 }
 
 // Decides which look the face has: your preference, whether Sparky is engaged and whether
-// you have been away from the keyboard.
+// the radio is up.
 class FaceController {
     constructor(overlay) {
         this._overlay = overlay;
         this._pref = 'auto';        // auto | companion | ambient | hidden
-        this._idleSeconds = 120;
         this._state = 'offline';
         this._engaged = false;
-        this._userIdle = false;
         this._away = false;         // Sparky asked the face to get out of the way
+        this._askedAway = false;    // in so many words (`sparky face away`), not just because a window opened
+        this._party = false;        // the radio is playing
+        this._radio = false;        // the radio is up, playing or not
+        this._opened = new Set();   // the windows it stepped aside for, while they are open
         this._engagedTimer = null;
         this._monitor = global.backend.get_core_idle_monitor();
-        this._idleWatch = null;
         this._activeWatch = null;
-        this._armIdle();
         this._armActive();
-        this._windowSignal = global.display.connect('window-created', () => {
-            // Something was opened on the screen: stop covering it.
-            if (this._overlay.mode === 'ambient') {
-                this._away = true;
-                this._evaluate();
-            }
-        });
-        this._evaluate();
-    }
-
-    _armIdle() {
-        if (this._idleWatch)
-            this._monitor.remove_watch(this._idleWatch);
-        this._idleWatch = this._monitor.add_idle_watch(this._idleSeconds * 1000, () => {
-            this._userIdle = true;
+        this._windowSignal = global.display.connect('window-created', (_display, window) => {
+            // Something was opened on the screen: stop covering it, for as long as it is there.
+            if (!this._away && this._overlay.mode !== 'ambient')
+                return;
+            this._away = true;
+            this._opened.add(window);
+            window.connectObject(
+                'notify::minimized', () => this._recover(),
+                'unmanaged', () => {
+                    this._opened.delete(window);
+                    this._recover();
+                }, this);
             this._evaluate();
         });
+        this._evaluate();
     }
 
     _armActive() {
         this._activeWatch = this._monitor.add_user_active_watch(() => {
             this._activeWatch = null;
-            this._userIdle = false;
-            this._away = false;
+            this._away = this._askedAway = false;
             this._evaluate();
             this._armActive();
         });
@@ -517,19 +619,40 @@ class FaceController {
 
     setPref(pref) {
         if (pref === 'away') {
-            this._away = true;
+            this._away = this._askedAway = true;
+            this._overlay.setLowered(true);     // even when always on top
+            if (!this._engaged && !this._engagedTimer)
+                this._endExchangeSoon();        // asked outside an exchange (a background job)
         } else if (['auto', 'companion', 'ambient', 'hidden'].includes(pref)) {
             this._pref = pref;
-            this._away = false;
+            this._away = this._askedAway = false;
+            this._overlay.setLowered(false);
         }
         this._evaluate();
     }
 
-    setIdleSeconds(n) {
-        if (n > 0 && n !== this._idleSeconds) {
-            this._idleSeconds = n;
-            this._armIdle();
-        }
+    setOnTop(on) {
+        this._overlay.setOnTop(on);
+    }
+
+    setRadio(on) {
+        this._radio = on;
+        this._overlay.setRadio(on);
+        this._evaluate();
+    }
+
+    setParty(on) {
+        this._party = on;
+        this._overlay.setParty(on);
+        this._evaluate();
+    }
+
+    // Whether the orb comes out to dance: with the radio playing, unless asked away or something other than
+    // the radio's own window was opened while it had stepped aside.
+    _dancing() {
+        if (!this._party || this._askedAway)
+            return false;
+        return !this._away || [...this._opened].every(w => w.minimized || w.get_title() === 'Radio');
     }
 
     setState(state) {
@@ -542,41 +665,125 @@ class FaceController {
         if (active) {
             this._engaged = true;
         } else {
-            this._engagedTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 8, () => {
-                this._engagedTimer = null;
-                this._engaged = false;
-                this._evaluate();
-                return GLib.SOURCE_REMOVE;
-            });
+            this._endExchangeSoon();
+        }
+        this._evaluate();
+    }
+
+    _endExchangeSoon() {
+        this._engagedTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 8, () => {
+            this._engagedTimer = null;
+            this._engaged = false;
+            this._recover();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Come back once the exchange is over and nothing it stepped aside for is still on screen.
+    _recover() {
+        const onScreen = w => !w.minimized && w.window_type !== Meta.WindowType.DESKTOP;
+        if (!this._engaged && ![...this._opened].some(onScreen)) {
+            this._away = this._askedAway = false;
+            this._overlay.setLowered(false);
         }
         this._evaluate();
     }
 
     _evaluate() {
-        let mode;
-        if (this._state === 'quiet') {      // dark and still: a screen lighting up is the last thing wanted
-            this._overlay.setMode('hidden');
-            return;
-        }
-        switch (this._pref) {
-        case 'hidden': mode = 'hidden'; break;
-        case 'companion': mode = 'companion'; break;
-        case 'ambient': mode = this._away ? 'companion' : 'ambient'; break;
-        default:
-            mode = this._userIdle && !this._away ? 'ambient' : this._engaged ? 'companion' : 'hidden';
-        }
-        this._overlay.setMode(mode);
+        this._overlay.setMode(faceMode({pref: this._pref, state: this._state,
+            away: this._away, engaged: this._engaged, dancing: this._dancing(), radio: this._radio}));
     }
 
     destroy() {
         for (const id of [this._engagedTimer])
             if (id)
                 GLib.source_remove(id);
-        if (this._idleWatch)
-            this._monitor.remove_watch(this._idleWatch);
         if (this._activeWatch)
             this._monitor.remove_watch(this._activeWatch);
         global.display.disconnect(this._windowSignal);
+        for (const window of this._opened)
+            window.disconnectObject(this);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The radio (sparky/radioapp.py) is a process of its own. While it runs, this follows that it is up (the face
+// must not cover it), whether it is playing and how loud the music is, so that the orb can dance to it.
+// Nothing is drawn here.
+// ---------------------------------------------------------------------------
+class RadioWatch {
+    constructor(onUp, onPlaying, onLevel) {
+        this._onUp = onUp;
+        this._onPlaying = onPlaying;
+        this._onLevel = onLevel;
+        this._path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'sparky-radio.sock']);
+        this._cancellable = new Gio.Cancellable();
+        this._conn = null;
+        this._connecting = false;
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+            this._connect();
+            return GLib.SOURCE_CONTINUE;
+        });
+        this._connect();
+    }
+
+    _connect() {
+        if (this._conn || this._connecting || !GLib.file_test(this._path, GLib.FileTest.EXISTS))
+            return;
+        this._connecting = true;
+        new Gio.SocketClient().connect_async(Gio.UnixSocketAddress.new(this._path), this._cancellable, (c, res) => {
+            this._connecting = false;
+            try {
+                this._conn = c.connect_finish(res);
+                this._conn.get_output_stream().write_all(new TextEncoder().encode('{"cmd": "subscribe"}\n'), null);
+            } catch (e) {
+                this._close();      // left behind by a radio that is gone, or not there yet: tried again soon
+                return;
+            }
+            this._onUp(true);
+            this._read(new Gio.DataInputStream({base_stream: this._conn.get_input_stream()}));
+        });
+    }
+
+    _read(input) {
+        input.read_line_async(GLib.PRIORITY_DEFAULT, this._cancellable, (stream, res) => {
+            let line;
+            try {
+                [line] = stream.read_line_finish_utf8(res);
+            } catch (e) {
+                line = null;
+            }
+            if (this._cancellable.is_cancelled())
+                return;
+            if (line === null) {
+                this._close();
+                return;
+            }
+            try {
+                const m = JSON.parse(line);
+                if (m.type === 'playing')
+                    this._onPlaying(!!m.on);
+                else if (m.type === 'level')
+                    this._onLevel(m.db);
+            } catch (e) {
+                console.error(`Sparky radio: ${e}`);
+            }
+            this._read(input);
+        });
+    }
+
+    _close() {
+        this._conn?.close(null);
+        this._conn = null;
+        this._onPlaying(false);
+        this._onUp(false);
+    }
+
+    destroy() {
+        this._cancellable.cancel();
+        GLib.source_remove(this._timer);
+        this._conn?.close(null);
+        this._conn = null;
     }
 }
 
@@ -815,11 +1022,15 @@ export default class SparkyExtension extends Extension {
         this._face = new FaceOverlay();     // a shader by default; `face_renderer = cairo` in Sparky's config forces the fallback
         this._faceCtl = new FaceController(this._face);
         this._keyboard = new KeyboardOverlay();
+        this._radio = new RadioWatch(up => this._faceCtl?.setRadio(up), on => this._faceCtl?.setParty(on),
+            db => this._face?.setMusic(db));
 
         this._connect();
     }
 
     disable() {
+        this._radio?.destroy();
+        this._radio = null;
         this._keyboard?.destroy();
         this._keyboard = null;
         this._faceCtl?.destroy();
@@ -917,8 +1128,8 @@ export default class SparkyExtension extends Extension {
             this._face?.setRenderer(e.face_renderer);
             if (e.face_color)
                 this._face?.setColor(e.face_color);
-            this._faceCtl?.setIdleSeconds(e.face_idle);
             this._faceCtl?.setPref(e.face);
+            this._faceCtl?.setOnTop(!!e.face_on_top);
             this._setState(e.state);
             break;
         case 'level':
@@ -933,8 +1144,9 @@ export default class SparkyExtension extends Extension {
         case 'face':
             if (e.color)
                 this._face?.setColor(e.color);
-            this._faceCtl?.setIdleSeconds(e.idle);
             this._faceCtl?.setPref(e.mode);
+            if ('on_top' in e)
+                this._faceCtl?.setOnTop(!!e.on_top);
             break;
         case 'state':
             this._setState(e.state);

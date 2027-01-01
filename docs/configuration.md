@@ -28,8 +28,8 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `max_talk_seconds` | `60` |  | The longest you can talk in one go, in seconds; past it, what you have said so far is acted on. |
 | `detector_min_loudness` | `200` | yes | The name and "stop" detectors trained from your recordings tend to misfire on near-silence, so a hit counts only if the sound it fired on was at least this loud (same scale as min_loudness). Quieter speech is still listened to and understood from its words. 0 turns this off. |
 | `wake_model` | `true` | yes | Use the name detector trained from your recordings (sparky train sparky) when it exists. |
-| `face` | `"auto"` |  | The face on the desktop (drawn by the extension): auto / companion / ambient / hidden. auto = a small orb in the bottom-right corner while Sparky is engaged, the whole screen after face_idle_seconds without you touching the machine, nothing otherwise. |
-| `face_idle_seconds` | `120` |  |  |
+| `face` | `"auto"` |  | The face on the desktop (drawn by the extension): auto / companion / ambient / hidden. auto = a small orb in the middle of the desktop while Sparky is engaged (or dancing to the radio), nothing otherwise. ambient = the whole screen. |
+| `face_on_top` | `false` |  | Keep the small orb above application windows. Off, it is part of the desktop: any window covers it. `sparky face top` and `sparky face under` switch it. |
 | `face_color` | `"amber"` |  | The orb's colour: amber, cyan, violet, green, red, pink, white, or a hex code like "#ff8800". Applies at once (`sparky set face_color violet`). |
 | `face_renderer` | `"gpu"` |  | gpu (a shader, sharp and light) or cairo (drawn on the processor) |
 | `skip_room_talk` | `true` | yes | With the name detector running, skip transcribing speech that sounded nothing like the name while Sparky is idle. Saves most of the CPU in a room with talk and noise. |
@@ -58,6 +58,14 @@ commented template). Only the keys you set are used; everything else keeps its d
 | `keyboard_camera` | `"auto"` |  | Which camera tracks the hand: auto (the colour one, or the infrared one when the room is dark), rgb or ir. |
 | `keyboard_seconds` | `100` |  | It gives up after this many seconds, however far you got. |
 | `keyboard_peek` | `false` |  | Show each character for a moment as it is typed. Off: only a dot per character appears, and the overlay is never told which keys were pressed. `sparky keyboard --peek` turns it on for one session. |
+| `hand_min_size` | `0.07` |  | How near the camera a hand must be to press anything on the keyboard or the radio: the smallest palm that counts, as a fraction of the camera picture's height. Raise it if someone far off still presses things, lower it if a hand close by is ignored; 0 turns this off. Read when the hand tracker starts. |
 | `radio_stations` | `[]` |  | The on-screen radio (`sparky radio`, worked by hand like the keyboard). Its stations, the first six on the preset buttons; empty means the built-in ones (sparky/radio.py). Each is { name = "...", url = "...", short = "button label", kind = "chill", say = "as spoken", dial = "105.1" }; name and url are required. |
+| `radio_stations_uk` | `[]` |  | The UK and Israel banks of presets (the flag buttons; radio_stations above is the Sweden one), in the same form; empty means the built-in ones. |
+| `radio_stations_israel` | `[]` |  |  |
 | `radio_dwell` | `0.8` |  | Seconds to hold a fingertip on a control of the radio to press it. |
-| `radio_size` | `780` |  | How wide the radio is on screen, in pixels (it is half as tall). |
+| `radio_size` | `780` |  | How wide the radio is on screen, in pixels (a little over half as tall). |
+| `mouse_dwell` | `0.9` |  | The hand mouse (`sparky mouse`): seconds to hold the pointer still to click. |
+| `mouse_gestures` | `["rightclick", "scroll", "grab", "throw", "swipe", "zoom", "palms"]` |  | Its extra gestures; leave one out to turn it off. rightclick: thumb out while pointing. scroll: two fingers. grab: a fist drags a window. throw: let go while moving (half screen, maximise, minimise). swipe: open hand switches windows. zoom: two pointing hands. palms: both hands open and still closes the mouse. |
+| `mouse_scroll_natural` | `true` |  | Two-finger scrolling moves the page with the fingers, as on a touch screen; false: like a mouse wheel. |
+| `mouse_idle_seconds` | `600` |  | It closes itself after this many seconds without a hand in view (0: never). |
+| `mouse_apps` | `[]` |  | What a two-hand zoom and a fist do in particular applications, on top of the built-in ones for KiCad and Bambu Studio. Each is { name = "...", wm_class = "...", title = "...", zoom = [], drag = "middle", hold = [], verb = "pan" }; wm_class or title is required. All settings: sparky/mouseprofiles.py. |

@@ -113,10 +113,12 @@ DEFAULTS = {
     # Use the name detector trained from your recordings (sparky train sparky) when it exists.
     'wake_model': True,
     # The face on the desktop (drawn by the extension): auto | companion | ambient | hidden.
-    # auto = a small orb in the bottom-right corner while Sparky is engaged, the whole screen
-    # after face_idle_seconds without you touching the machine, nothing otherwise.
+    # auto = a small orb in the middle of the desktop while Sparky is engaged (or dancing to the
+    # radio), nothing otherwise. ambient = the whole screen.
     'face': 'auto',
-    'face_idle_seconds': 120,
+    # Keep the small orb above application windows. Off, it is part of the desktop: any window
+    # covers it. `sparky face top` and `sparky face under` switch it.
+    'face_on_top': False,
     # The orb's colour: amber, cyan, violet, green, red, pink, white, or a hex code like "#ff8800".
     # Applies at once (`sparky set face_color violet`).
     'face_color': 'amber',
@@ -179,14 +181,36 @@ DEFAULTS = {
     # Show each character for a moment as it is typed. Off: only a dot per character appears, and the overlay is
     # never told which keys were pressed. `sparky keyboard --peek` turns it on for one session.
     'keyboard_peek': False,
+    # How near the camera a hand must be to press anything on the keyboard or the radio: the smallest palm that
+    # counts, as a fraction of the camera picture's height. Raise it if someone far off still presses things,
+    # lower it if a hand close by is ignored; 0 turns this off. Read when the hand tracker starts.
+    'hand_min_size': 0.07,
     # The on-screen radio (`sparky radio`, worked by hand like the keyboard). Its stations, the first six on the
     # preset buttons; empty means the built-in ones (sparky/radio.py). Each is { name = "...", url = "...",
     # short = "button label", kind = "chill", say = "as spoken", dial = "105.1" }; name and url are required.
     'radio_stations': [],
+    # The UK and Israel banks of presets (the flag buttons; radio_stations above is the Sweden one), in the same
+    # form; empty means the built-in ones.
+    'radio_stations_uk': [],
+    'radio_stations_israel': [],
     # Seconds to hold a fingertip on a control of the radio to press it.
     'radio_dwell': 0.8,
-    # How wide the radio is on screen, in pixels (it is half as tall).
+    # How wide the radio is on screen, in pixels (a little over half as tall).
     'radio_size': 780,
+    # The hand mouse (`sparky mouse`): seconds to hold the pointer still to click.
+    'mouse_dwell': 0.9,
+    # Its extra gestures; leave one out to turn it off. rightclick: thumb out while pointing. scroll: two fingers. grab: a fist drags a window. throw: let
+    # go while moving (half screen, maximise, minimise). swipe: open hand switches windows. zoom: two pointing hands.
+    # palms: both hands open and still closes the mouse.
+    'mouse_gestures': ['rightclick', 'scroll', 'grab', 'throw', 'swipe', 'zoom', 'palms'],
+    # Two-finger scrolling moves the page with the fingers, as on a touch screen; false: like a mouse wheel.
+    'mouse_scroll_natural': True,
+    # It closes itself after this many seconds without a hand in view (0: never).
+    'mouse_idle_seconds': 600,
+    # What a two-hand zoom and a fist do in particular applications, on top of the built-in ones for KiCad and
+    # Bambu Studio. Each is { name = "...", wm_class = "...", title = "...", zoom = [], drag = "middle",
+    # hold = [], verb = "pan" }; wm_class or title is required. All settings: sparky/mouseprofiles.py.
+    'mouse_apps': [],
 }
 # How long a gap must last before a job report is spoken into it.
 REPORT_SETTLE = 0.6
@@ -452,7 +476,8 @@ class Sparky:
                 'voice': self.cfg['voice'] if self.voice else None,
                 'talking': bool(self.voice and self.voice.pending),   # true even while it is held back
                 'mined': mined_count(), 'jobs': self.jobs.listing(), 'mail': True,
-                'face': self.cfg['face'], 'face_idle': self.cfg['face_idle_seconds'],
+                'face': self.cfg['face'],
+                'face_on_top': self.cfg['face_on_top'],
                 'face_renderer': self.cfg['face_renderer'], 'face_color': self.cfg['face_color'],
                 'trained': sorted(f[:-4].replace('_', ' ') for f in os.listdir(WAKE_MODELS) if f.endswith('.npz'))
                 if os.path.isdir(WAKE_MODELS) else []}
@@ -1550,7 +1575,11 @@ class Sparky:
                     if mode != 'away':          # "away" is for now only; the rest is remembered
                         self.cfg['face'] = mode
                         save_setting('face', mode)
-                    await self.emit({'type': 'face', 'mode': mode, 'idle': self.cfg['face_idle_seconds']})
+                    await self.emit({'type': 'face', 'mode': mode})
+                elif cmd == 'face' and msg.get('mode') in ('top', 'under'):
+                    self.cfg['face_on_top'] = msg['mode'] == 'top'
+                    save_setting('face_on_top', self.cfg['face_on_top'])
+                    await self.emit({'type': 'face', 'on_top': self.cfg['face_on_top']})
                 elif cmd == 'subscribe':
                     if msg.get('levels'):
                         self.level_clients.add(writer)
@@ -1624,8 +1653,8 @@ class Sparky:
                         if key in ('quiet_hours', 'quiet_days'):
                             await self.apply_quiet(announce=True)
                         if key.startswith('face'):
-                            await self.emit({'type': 'face', 'mode': self.cfg['face'], 'idle': self.cfg['face_idle_seconds'],
-                                             'color': self.cfg['face_color']})
+                            await self.emit({'type': 'face', 'mode': self.cfg['face'],
+                                             'color': self.cfg['face_color'], 'on_top': self.cfg['face_on_top']})
                     except ValueError as e:
                         reply = f'cannot set {key}: {e}'
                     writer.write((json.dumps({'type': 'note', 'text': reply}) + '\n').encode())

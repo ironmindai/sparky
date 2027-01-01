@@ -155,6 +155,11 @@ class Session:
         args = GLib.Variant('(sdd)', (s.path, (x - s.x) * s.scale, (y - s.y) * s.scale))
         call(RD, self.rd, RDS, 'NotifyPointerMotionAbsolute', args)
 
+    def nudge(self, dx, dy):
+        """Move the pointer by this much, as a real mouse does: an application that has locked the pointer for
+        an endless drag (KiCad's pan) sees only this, never an absolute position."""
+        call(RD, self.rd, RDS, 'NotifyPointerMotionRelative', GLib.Variant('(dd)', (float(dx), float(dy))))
+
     def glide(self, x0, y0, x1, y1, steps=16, duration=0.25):
         for i in range(1, steps + 1):
             t = i / steps
